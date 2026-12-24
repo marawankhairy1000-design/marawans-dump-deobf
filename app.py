@@ -3,10 +3,15 @@ CHANGELOG: Render deploy; sandbox timeout/env/import guard, debug/Vector3/Color3
 string/math folding; eval() removed; 20 passes; bytecode detection; more URL forms, 8 links, per-host limit;
 /api?json=1; TTL cache; mode validation; ROT13 and XOR 0xAA; raw sandbox log.
 """
-import base64, codecs, hashlib, http.client, time, ipaddress, os, re, subprocess, sys, urllib.parse
+import base64, codecs, hashlib, http.client, time, ipaddress, os, re, subprocess, sys, threading, urllib.parse, secrets, tempfile
+from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)  # real client IP behind Render
+SLOTS = threading.BoundedSemaphore(2)  # sandbox processes at the same time
+LOCK = threading.Lock()
+HITS = {}
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 TOKEN = re.compile(r'''
@@ -607,6 +612,96 @@ def decode_encoded_literals(tokens):
         out.append(('str', decoded) if decoded is not None else (kind, value))
     return out
 
+def _operand(x):
+    return x is not None and (x[0] in ('num','str','raw') or x[1] in (')',']','}','end','true','false','nil')
+                              or (x[0] == 'name' and x[1] not in KEYWORDS))
+
+def fold_calls(t):
+    """#"s", tonumber, tostring, string.byte, ("s"):sub() on constants."""
+    own = declared_names(t) | {t[i][1] for i in range(len(t) - 1) if t[i+1][1] == '='}
+    out, i = [], 0
+    def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
+    def is_str(k): return k < len(t) and t[k][0] == 'str'
+    def integer(k):
+        return int(number(t[k][1])) if k < len(t) and t[k][0] == 'num' and re.fullmatch(r'\d{1,9}', t[k][1]) else None
+    while i < len(t):
+        prev = out[-1] if out else None
+        field = prev is not None and prev[1] in ('.', ':', 'function')
+        name = v(i)
+        if name == '(' and is_str(i+1) and v(i+2) == ')' and v(i+3) == ':' and v(i+4) in ('sub','byte','rep','len') and v(i+5) == '(' and not _operand(prev) and 'string' not in own:
+            comma = [] if v(i+6) == ')' else [('sym', ',')]
+            t = t[:i] + [('name','string'), ('sym','.'), t[i+4], ('sym','('), t[i+1], *comma] + t[i+6:]
+            continue
+        if name == '#' and is_str(i+1) and v(i+2) not in ('^','[','.',':','('):
+            out.append(('num', str(len(t[i+1][1])))); i += 2; continue
+        if not field and name == 'tonumber' and name not in own and v(i+1) == '(' and is_str(i+2):
+            text, base, end = t[i+2][1].strip(), 10, i + 3
+            if v(end) == ',': base, end = integer(end+1), end + 2
+            if v(end) == ')' and base and 2 <= base <= 36 and re.fullmatch(r'[0-9a-zA-Z]{1,12}', text):
+                try:
+                    n = int(text, base)
+                    if n < 2**53: out.append(('num', str(n))); i = end + 1; continue
+                except ValueError: pass
+        if not field and name == 'tostring' and name not in own and v(i+1) == '(' and integer(i+2) is not None and v(i+3) == ')':
+            out.append(('str', str(integer(i+2)))); i += 4; continue
+        if not field and name == 'string' and name not in own and v(i+1) == '.' and v(i+2) == 'byte' and v(i+3) == '(' and is_str(i+4):
+            pos, end = 1, i + 5
+            if v(end) == ',': pos, end = integer(end+1), end + 2
+            if v(end) == ')' and pos and pos <= len(t[i+4][1]):
+                out.append(('num', str(ord(t[i+4][1][pos-1])))); i = end + 1; continue
+        out.append(t[i]); i += 1
+    return out
+
+def propagate(t):
+    """Replace locals that hold a constant and are never reassigned, inside their own scope."""
+    if any(t[i][1] == 'if' and i and t[i-1][1] in ('=','(',',','return','{','..','and','or') for i in range(len(t))):
+        return t  # Luau if-expressions would confuse scope tracking
+    where = {}
+    for i, (k, v) in enumerate(t):
+        if k == 'name' and not (i and t[i-1][1] in ('.', ':')): where.setdefault(v, []).append(i)
+    raws = ' '.join(v for k, v in t if k == 'raw')
+    def assigned(i):
+        j = i + 1
+        while j + 1 < len(t) and t[j][1] == ',' and t[j+1][0] == 'name': j += 2
+        return j < len(t) and t[j][1] in ('=','+=','-=','*=','/=','%=','^=','..=')
+    consts, drop, tried = {}, set(), 0
+    for i in range(len(t) - 3):
+        if not (t[i][1] == 'local' and t[i+1][0] == 'name' and t[i+2][1] == '=' and t[i+3][0] in ('num','str')):
+            continue
+        after = t[i+4] if i + 4 < len(t) else None
+        if after and not (after[1] in (';','local','return','if','for','while','function','end','do','repeat') or after[0] == 'name' and after[1] not in ('and','or')):
+            continue
+        name = t[i+1][1]
+        uses = [k for k in where.get(name, []) if k != i+1]
+        tried += 1
+        if tried > 300: break
+        if not uses or uses[0] < i or name in raws or len(uses) > 500 or (len(t[i+3][1]) > 200 and len(uses) > 1):
+            continue
+        if any(assigned(k) or t[k-1][1] in ('local','function','for') for k in uses): continue
+        depth, end = 0, len(t)
+        for j in range(i + 4, len(t)):
+            word = t[j][1] if t[j][0] == 'name' else None
+            if word in ('function','if','do','repeat'): depth += 1
+            elif word in ('end','until'): depth -= 1
+            if depth < 0 or (depth == 0 and word in ('else','elseif')): end = j; break
+        # parameters with the same name would shadow the constant
+        shadow = any(t[k-1][1] in ('(', ',') and k + 1 < len(t) and t[k+1][1] in (')', ',') and
+                     any(t[m][1] == 'function' for m in range(max(k-12, 0), k)) for k in uses)
+        if shadow or uses[-1] >= end: continue
+        for k in uses: consts[k] = t[i+3]
+        drop.update(range(i, i + 4))
+    if not consts: return t
+    out = []
+    for i, x in enumerate(t):
+        if i in drop: continue
+        if i not in consts: out.append(x); continue
+        nxt = t[i+1][1] if i + 1 < len(t) and t[i+1][0] != 'str' else None
+        if nxt in ('.', ':', '[', '^'):
+            if _operand(out[-1] if out else None): out.append(('sym', ';'))
+            out += [('sym','('), consts[i], ('sym',')')]
+        else: out.append(consts[i])
+    return out
+
 def deobfuscate(src, mode):
     detected = [n for n, p in SIGNS if re.search(p, src)]
     if mode == 0:  # auto: run the sandbox whenever the text shows runtime encoding
@@ -618,6 +713,7 @@ def deobfuscate(src, mode):
         if mode >= 2:
             t = decode_encoded_literals(t)
             t = fold_concat(fold_table_concat(inline_tables(fold_char(fold_bit32(fold_math(fold_numbers(t)))))))
+        if mode >= 7: t = propagate(fold_calls(t))
         if mode >= 7: t = fold_concat(fold_table_concat(fold_string_ops(fold_strings(fold_char(fold_bit32(fold_math(t)))))))
         inner = unwrap(t) if mode >= 3 else None
         if inner is not None: t, layers = inner, layers + 1
@@ -655,6 +751,12 @@ def deobfuscate(src, mode):
             code = decoded if clean else decoded + '\n\n-- ===== Original (cleaned) =====\n' + code
             note += f' الـ Sandbox لقط {len(layers_found)} طبقة.'
         if not clean: extra += ['', '-- ===== Sandbox log =====', log]
+        did = re.sub(r'--\[\[LAYER\]\]\n.*?\n--\[\[END\]\]\n?', '', log, flags=re.S).strip()
+        heavy = vm or (len(src) > 1500 and re.match(r'\s*(--[^\n]*\n\s*)*return\s*\(?\s*function', src))
+        if heavy and did and not did.startswith('--'):
+            code = ('-- ===== اللي سواه السكربت وقت التشغيل (مو الكود الأصلي) =====\n' + did[:100000]
+                    + '\n\n-- ===== الكود بعد التنظيف =====\n' + code)
+            note += ' السكربت ثقيل التشفير، فحطيت لك سلوكه وقت التشغيل في البداية.'
     if clean and re.search(r'\bload(string)?\s*\(', code): note += ' بقيت طبقة loadstring ديناميكية أو تعتمد على قيم وقت التشغيل ولم يمكن إثبات محتواها بالتحليل الساكن.'
     return {'links': links, 'code': code + '\n' + '\n'.join(extra), 'detected': detected or ['غير معروف'], 'note': note}
 
@@ -662,8 +764,10 @@ def deobfuscate(src, mode):
 LUA = r"""
 local src = ...
 local stdout, size, n = io.stdout, 0, 0
+local DUMP = os.getenv("SANDBOX_DUMP") == "1"
 local rawload, rawconcat, sub, fmt, tostr, typ, sel = loadstring, table.concat, string.sub, string.format, tostring, type, select
-local function log(s) if n < 3000 and size < 600000 then n = n + 1; size = size + #s; stdout:write(s, "\n"); stdout:flush() end end
+local repeats = {}
+local function log(s) if s ~= "end" and s ~= "end)" then repeats[s] = (repeats[s] or 0) + 1; if repeats[s] > 5 then return end end if n < (DUMP and 200000 or 3000) and size < (DUMP and 8000000 or 600000) then n = n + 1; size = size + #s; stdout:write(s, "\n"); stdout:flush() end end
 local function show(v)
   if typ(v) == "string" then return fmt("%q", sub(v, 1, 4000)) end
   if typ(v) == "number" or typ(v) == "boolean" or v == nil then return tostr(v) end
@@ -671,17 +775,69 @@ local function show(v)
 end
 local env = {}
 local names = setmetatable({}, {__mode = "k"})
-local function proxy(name)
-  local p = newproxy(true); local m = getmetatable(p); names[p] = name
-  m.__index = function(_, k) return proxy(name .. "." .. tostr(k)) end
-  m.__newindex = function(_, k, v) log(name .. "." .. tostr(k) .. " = " .. show(v)) end
-  m.__call = function(_, ...)
-    local a = {}
-    for i = 1, sel("#", ...) do local v = sel(i, ...); a[i] = names[v] or show(v) end
-    local c = name .. "(" .. rawconcat(a, ", ") .. ")"; log(c); return proxy(c)
+local parents, keys, used, ran = setmetatable({}, {__mode = "k"}), setmetatable({}, {__mode = "k"}), {}, {}
+local depth, proxy, value = 0, nil, nil
+local function var(base)
+  base = tostr(base):gsub("[^%w_]", "")
+  if base == "" or base:match("^%d") then base = "obj" end
+  used[base] = (used[base] or 0) + 1
+  return used[base] == 1 and base or base .. used[base]
+end
+-- render a value; callbacks are run once so their behaviour is logged inside "function ... end"
+value = function(v, pending)
+  if names[v] then return names[v] end
+  if typ(v) == "function" and pending then pending[#pending + 1] = v; return "function(p1, p2)" end
+  return show(v)
+end
+local function body(f)
+  if depth < 4 and not ran[f] then
+    ran[f] = true; depth = depth + 1
+    local ok, e = pcall(f, proxy("p1"), proxy("p2"))
+    if not ok then log("-- callback error: " .. tostr(e)) end
+    depth = depth - 1
   end
-  m.__tostring = function() return name end
-  m.__concat = function(a, b) return tostr(a) .. tostr(b) end
+end
+proxy = function(name, parent, key)
+  local p = newproxy(true); local m = getmetatable(p)
+  names[p], parents[p], keys[p] = name, parent, key
+  m.__index = function(self, k)
+    local id = typ(k) == "string" and k:match("^[%a_][%w_]*$")
+    return proxy(names[self] .. (id and "." .. k or "[" .. value(k) .. "]"), self, k)
+  end
+  m.__newindex = function(self, k, v)
+    local pending = {}
+    log(names[self] .. "." .. tostr(k) .. " = " .. value(v, pending))
+    for _, f in ipairs(pending) do body(f); log("end") end
+  end
+  m.__call = function(self, ...)
+    local a, pending, from, key = {}, {}, parents[self], keys[self]
+    local first = 1
+    if from and sel("#", ...) > 0 and rawequal((...), from) then first = 2 end
+    for i = first, sel("#", ...) do a[#a + 1] = value((sel(i, ...)), pending) end
+    local head = first == 2 and (names[from] .. ":" .. tostr(key)) or names[self]
+    local call = head .. "(" .. rawconcat(a, ", ") .. ")"
+    local k = tostr(key or "")
+    local result = call
+    if #pending == 0 and (k == "new" or k == "Clone" or k:match("^Get") or k:match("^Find") or k:match("^WaitFor") or k:match("^HttpGet")) then
+      local hint = k
+      local arg = sel(first, ...)
+      if k:match("^HttpGet") then hint = "source" elseif typ(arg) == "string" and #arg < 30 then hint = arg end
+      result = var(hint); log("local " .. result .. " = " .. call)
+    else
+      if #pending == 1 and call:sub(-17) == "function(p1, p2))" then call = call:sub(1, -2) end
+      log(call)
+      local open = call:sub(-16) == "function(p1, p2)"
+      for _, f in ipairs(pending) do body(f); log(open and "end)" or "end") end
+    end
+    return proxy(result)
+  end
+  m.__tostring = function(self) return names[self] end
+  m.__concat = function(x, y) return tostr(x) .. tostr(y) end
+  m.__len = function() return 0 end
+  m.__unm = function(x) return proxy("-" .. value(x)) end
+  for op, sign in pairs({__add = "+", __sub = "-", __mul = "*", __div = "/", __mod = "%", __pow = "^"}) do
+    m[op] = function(x, y) return proxy("(" .. value(x) .. " " .. sign .. " " .. value(y) .. ")") end
+  end
   return p
 end
 for _, k in ipairs({"assert","error","ipairs","next","pairs","pcall","rawequal","rawget","rawset","select","setmetatable","getmetatable","tonumber","tostring","type","unpack","xpcall","newproxy"}) do env[k] = _G[k] end
@@ -694,6 +850,7 @@ env.setfenv = function(f) return f end
 env.print = function(...) local a = {} for i = 1, sel("#", ...) do a[i] = show((sel(i, ...))) end log("print(" .. rawconcat(a, ", ") .. ")") end
 env.warn = env.print
 env.loadstring = function(code, name)
+  if names[code] then log("loadstring(" .. names[code] .. ")()"); return function() return proxy("loaded") end end
   if typ(code) ~= "string" or sub(code, 1, 1) == "\27" then return nil, "blocked" end
   log("--[[LAYER]]\n" .. sub(code, 1, 300000) .. "\n--[[END]]")
   local f, e = rawload(code, name); if f then setfenv(f, env) end; return f, e
@@ -712,7 +869,7 @@ env.debug = {getinfo = function() return {source = "", currentline = 0} end, tra
 env.Vector3 = {new = function(x, y, z) x, y, z = x or 0, y or 0, z or 0; return {X = x, Y = y, Z = z, Magnitude = math.sqrt(x*x + y*y + z*z)} end}
 local function color(r, g, b) return {R = r, G = g, B = b} end
 env.Color3 = {new = color, fromRGB = color}
-local function wait() waits = waits + 1; if waits > 500 or os.clock() - t0 > budget then error("time budget exceeded", 0) end return 0.03 end
+local function wait() waits = waits + 1; if waits > (DUMP and 2000000 or 500) or os.clock() - t0 > budget then error("time budget exceeded", 0) end return 0.03 end
 local function run(f, ...) if typ(f) == "function" then local ok, e = pcall(f, ...); if not ok then log("-- task error: " .. tostr(e)) end end end
 env.wait, env.spawn, env.tick, env.time = wait, run, os.clock, os.clock
 env.delay = function(_, f, ...) run(f, ...) end
@@ -734,7 +891,21 @@ env.bit32 = {
   lshift = function(a, d) return (a * 2 ^ d) % 4294967296 end,
   rshift = function(a, d) return math.floor(a % 4294967296 / 2 ^ d) end,
 }
-env.typeof = typ
+env.typeof = function(v) return names[v] and "Instance" or typ(v) end
+env.pairs = function(t) if names[t] then return nothing, t, nil end return pairs(t) end
+env.ipairs = function(t) if names[t] then return nothing, t, 0 end return ipairs(t) end
+if DUMP then
+  local seen, count = {}, 0
+  local function keep(s)
+    if typ(s) == "string" and #s >= 4 and #s <= 20000 and count < 20000 and not seen[s] then
+      seen[s] = true; count = count + 1; log("--[[STR]] " .. fmt("%q", s):gsub("\\\n", "\\n"))
+    end
+    return s
+  end
+  local char, concat = env.string.char, env.table.concat
+  env.string.char = function(...) return keep(char(...)) end
+  env.table.concat = function(...) return keep(concat(...)) end
+end
 setmetatable(env, {__index = function(_, k) return proxy(tostr(k)) end})
 getmetatable("").__index = env.string
 local f, e = rawload(src, "input")
@@ -746,21 +917,202 @@ return ""
 """
 
 def sandbox_child():
-    try: from lupa.lua51 import LuaRuntime
+    code = sys.stdin.buffer.read().decode('latin-1')
+    try:
+        if code.startswith('--luajit\n'): from lupa.luajit21 import LuaRuntime
+        else: from lupa.lua51 import LuaRuntime
     except ImportError as e:
         sys.stdout.write('-- sandbox engine unavailable: ' + str(e) + '\n'); sys.exit(0)
     try:
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (600 * 1024 * 1024,) * 2)
     except (ImportError, ValueError, OSError): pass
+    if code.removeprefix('--luajit\n').lstrip('\ufeff').startswith('\x1b'):
+        sys.stdout.write('-- bytecode is blocked\n'); return
     lua = LuaRuntime(encoding='latin-1', register_eval=False, register_builtins=False, unpack_returned_tuples=True)
-    sys.stdout.buffer.write(str(lua.execute(LUA, sys.stdin.buffer.read().decode('latin-1'))).encode('latin-1', 'replace'))
+    sys.stdout.buffer.write(str(lua.execute(LUA, code)).encode('latin-1', 'replace'))
+
+def lua_quote(s):
+    """Byte-exact Lua literal (s holds one char per byte)."""
+    return '"' + ''.join(c if 32 <= ord(c) < 127 and c not in '"\\' else '\\%03d' % ord(c) for c in s) + '"'
+
+def skip_group(t, i):
+    """Index after the bracket group (or <generics>) that starts at i."""
+    depth = 0
+    while i < len(t):
+        if t[i][0] != 'str':
+            v = t[i][1]
+            if v in ('(', '{', '[', '<'): depth += 1
+            elif v in (')', '}', ']', '>'): depth -= 1
+            elif v == '>>': depth -= 2
+            if depth <= 0: return i + 1
+        i += 1
+    return i
+
+def skip_type(t, i):
+    def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
+    if v(i) in ('|', '&'): i += 1
+    while i < len(t):
+        if v(i) == '(':
+            i = skip_group(t, i)
+            if v(i) == '->': i = skip_type(t, i + 1)
+        elif v(i) in ('{', '<'): i = skip_group(t, i)
+        elif v(i) == 'typeof': i = skip_group(t, i + 1)
+        else:
+            i += 1
+            while v(i) == '.': i += 2
+            if v(i) == '<': i = skip_group(t, i)
+        while v(i) == '?': i += 1
+        if v(i) not in ('|', '&'): break
+        i += 1
+    return i
+
+def strip_types(t):
+    def v(k): return t[k][1] if 0 <= k < len(t) and t[k][0] != 'str' else None
+    out, i = [], 0
+    params, decl = 0, False   # params: bracket depth inside a function's parameter list
+    want = False              # saw "function", waiting for its "("
+    while i < len(t):
+        x = v(i)
+        if x == 'type' and i+2 < len(t) and t[i+1][0] == 'name' and v(i+2) in ('=', '<') and v(i-1) not in ('.', ':', 'local'):
+            j = i + 2
+            if v(j) == '<': j = skip_group(t, j)
+            if v(j) == '=':
+                if out and out[-1][1] == 'export': out.pop()
+                i = skip_type(t, j + 1); continue
+        if x == '::': i = skip_type(t, i + 1); continue
+        if x == 'function': want = True
+        elif want and x == '<': i = skip_group(t, i); continue
+        elif want and x == '(': want, params = False, 1
+        elif params:
+            if x == '(': params += 1
+            elif x == ')':
+                params -= 1
+                if not params and v(i+1) == ':':
+                    out.append(t[i]); i = skip_type(t, i + 2); continue
+            elif x == ':' and params == 1: i = skip_type(t, i + 1); continue
+        if x in ('local', 'for') and v(i+1) != 'function': decl = True
+        elif decl:
+            if x == ':': i = skip_type(t, i + 1); continue
+            if x != ',' and not (t[i][0] == 'name' and x not in KEYWORDS): decl = False
+        out.append(t[i]); i += 1
+    return out
+
+def interpolate(t):
+    """`a {x} b` -> ("a " .. tostring(x) .. " b")"""
+    out = []
+    for k, val in t:
+        if k != 'raw': out.append((k, val)); continue
+        parts, text, expr, depth = [], '', '', 0
+        for c in val[1:-1]:
+            if c == '{':
+                if not depth: parts.append([('str', unescape(text))]); text = ''
+                else: expr += c
+                depth += 1
+            elif c == '}' and depth:
+                depth -= 1
+                if not depth: parts.append([('name','tostring'), ('sym','('), *interpolate(lex(expr)), ('sym',')')]); expr = ''
+                else: expr += c
+            elif depth: expr += c
+            else: text += c
+        parts.append([('str', unescape(text))])
+        out.append(('sym','('))
+        for n, part in enumerate(parts):
+            if n: out.append(('sym','..'))
+            out += part
+        out.append(('sym',')'))
+    return out
+
+def rewrite_continue(t):
+    """continue -> goto a label at the end of the loop body (run by LuaJIT)."""
+    stack, inserts, pending, n = [], {}, False, 0
+    out = list(t)
+    for i, (k, v) in enumerate(t):
+        if k != 'name': continue
+        prev = t[i-1][1] if i else None
+        nxt = t[i+1][1] if i + 1 < len(t) else None
+        if v in ('for', 'while'): pending = True
+        elif v == 'do':
+            stack.append(['loop' if pending else 'do', i, None]); pending = False
+        elif v in ('function', 'repeat'): stack.append([v, i, None])
+        elif v == 'if' and prev not in ('=', '(', ',', 'return', '{', '..', 'and', 'or'): stack.append(['if', i, None])
+        elif v == 'continue' and nxt in (None, ';', 'end', 'else', 'elseif', 'until'):
+            loop = next((f for f in reversed(stack) if f[0] in ('loop', 'repeat')), None)
+            if loop:
+                if not loop[2]: n += 1; loop[2] = f'__c{n}'
+                out[i] = ('name', 'goto ' + loop[2])
+        elif v in ('end', 'until') and stack:
+            kind, start, label = stack.pop()
+            if label:
+                mark = [('sym', '::'), ('name', label), ('sym', '::')]
+                if kind == 'loop':
+                    inserts.setdefault(start + 1, []).append(('name', 'do'))
+                    mark.insert(0, ('name', 'end'))
+                inserts.setdefault(i, []).extend(mark)
+    final = []
+    for i, x in enumerate(out):
+        final += inserts.get(i, []) + [x]
+    return final, n > 0
+
+BINOPS = {'+','-','*','/','//','%','^','..','==','~=','<','>','<=','>=','and','or'}
+
+def skip_expr(t, i):
+    """Index after the expression that starts at i."""
+    def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
+    while i < len(t):
+        while v(i) in ('-', 'not', '#'): i += 1
+        if i >= len(t): break
+        if v(i) in ('(', '{'): i = skip_group(t, i)
+        elif v(i) == 'function':
+            depth = 0
+            while i < len(t):
+                if v(i) in ('function', 'if', 'do'): depth += 1
+                elif v(i) == 'end':
+                    depth -= 1
+                    if not depth: break
+                i += 1
+            i += 1
+        else: i += 1
+        while i < len(t):
+            if v(i) in ('.', ':'): i += 2
+            elif v(i) in ('(', '[', '{'): i = skip_group(t, i)
+            elif t[i][0] == 'str': i += 1
+            else: break
+        if v(i) not in BINOPS: break
+        i += 1
+    return i
+
+def if_expressions(t):
+    """x = if a then b else c  ->  an immediately called function."""
+    before = BINOPS | {'=', '(', ',', 'return', '{', '[', 'not'}
+    def sym(x): return ('sym', x)
+    def word(x): return ('name', x)
+    for i in range(len(t) - 1, 0, -1):   # innermost / rightmost first
+        if i >= len(t) or t[i] != ('name', 'if') or t[i-1][0] == 'str' or t[i-1][1] not in before: continue
+        out, j, ok = [sym('('), word('function'), sym('('), sym(')'), word('if')], i + 1, True
+        while ok:
+            k = skip_expr(t, j)
+            ok = k < len(t) and t[k][1] == 'then'
+            if not ok: break
+            m = skip_expr(t, k + 1)
+            ok = m < len(t) and t[m][1] in ('elseif', 'else')
+            if not ok: break
+            out += t[j:k] + [word('then'), word('return')] + t[k+1:m]
+            if t[m][1] == 'elseif': out.append(word('elseif')); j = m + 1; continue
+            end = skip_expr(t, m + 1)
+            out += [word('else'), word('return')] + t[m+1:end] + [word('end'), word('end'), sym(')'), sym('('), sym(')')]
+            t = t[:i] + out + t[end:]
+            break
+    return t
 
 def luau_to_lua(src):
-    """Rewrite name += expr (also -= *= /= %= ^= ..=) so Lua 5.1 can run it."""
+    """Rewrite common Luau syntax so the sandbox can run it. Plain Lua is returned untouched."""
     ops = {'+=', '-=', '*=', '/=', '%=', '^=', '..='}
-    t = lex(src)
-    if not any(k == 'sym' and v in ops for k, v in t): return src
+    t = lex(src.encode('utf-8', 'replace').decode('latin-1'))
+    original = list(t)
+    t = if_expressions(interpolate(strip_types(t)))
+    t, jumps = rewrite_continue(t)
+    if t == original and not any(k == 'sym' and v in ops for k, v in t): return src
     binary = ARITH | {'..','==','~=','<=','>=','<','>','and','or','.',':','(','[','{'}
     def operand_end(x):
         return x[0] in ('num','str') or x[1] in (')',']','}','end','true','false','nil') or x[0] == 'name' and x[1] not in KEYWORDS
@@ -783,9 +1135,15 @@ def luau_to_lua(src):
                 new = [('sym','='), *t[a:i], ('sym', v[:-1]), ('sym','('), *rhs, ('sym',')')]
                 t[i:j] = new
         i += 1
-    return ' '.join(quote(v) if k == 'str' else v for k, v in t)
+    code = ' '.join(lua_quote(v) if k == 'str' else v for k, v in t)
+    return '--luajit\n' + code if jumps else code
 
 def run_sandbox(src):
+    if not SLOTS.acquire(timeout=10): return '-- السيرفر مشغول، جرب بعد شوي'
+    try: return _run_sandbox(src)
+    finally: SLOTS.release()
+
+def _run_sandbox(src):
     timeout = int(os.environ.get('SANDBOX_TIMEOUT', '20'))
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), SANDBOX_TIMEOUT=str(timeout))
     try:
@@ -867,44 +1225,97 @@ def deobfuscate(src, mode):
         return {'links': [], 'code': src, 'detected': detected,
                 'note': f'السكربت حجمه {len(src)//1000}KB: تم إرجاعه دون معالجة لتجنب استهلاك موارد السيرفر. جرّب تقسيمه.'}
     result = _deobfuscate(src, mode)
-    if len(CACHE) >= 50: CACHE.pop(min(CACHE, key=lambda k: CACHE[k][1]), None)
-    CACHE[key] = (dict(result), time.time())
+    with LOCK:
+        if len(CACHE) >= 50: CACHE.pop(min(CACHE, key=lambda k: CACHE[k][1]), None)
+        CACHE[key] = (dict(result), time.time())
     return result
 
-PAGE = '''<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+PAGE = '''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MARAWAN DEOBF WEBSITE v1.6</title><style>
-:root{--bg:#1b1035;--box:#120a26;--line:#4b3a7a;--ink:#f4f0ff;--hi:#7cf5d0;--go:#ff5d8f}
-*{box-sizing:border-box}body{margin:auto;max-width:1100px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.6 Tahoma,sans-serif}
-h1{direction:ltr;text-align:center;font:900 clamp(24px,6vw,46px)/1.1 "Arial Black",sans-serif;color:var(--hi);text-shadow:4px 4px 0 var(--go);margin:18px 0 24px}
-textarea,select,button,#d{width:100%;margin:6px 0;padding:14px;border:2px solid var(--line);border-radius:10px;background:var(--box);color:var(--ink);font:inherit}
-textarea{height:42vh;direction:ltr;font:13px/1.5 Consolas,monospace;resize:vertical}
-#d{display:block;border-style:dashed;text-align:center;cursor:pointer}#f{display:none}
-button{cursor:pointer;font-weight:bold}#go{background:var(--go);border-color:var(--go);color:#1b1035;font-size:20px}
-button:disabled{opacity:.5}:focus-visible{outline:3px solid var(--hi)}
-#s{color:var(--hi);min-height:1.6em}
-@media(min-width:800px){main{display:grid;grid-template-columns:1fr 1fr;gap:16px}}
-</style>
-<h1>MARAWAN DEOBF WEBSITE v1.6</h1>
-<main><section><label id="d" for="f">ارفع ملف أو اسحبه هنا</label><textarea id="i" maxlength="800000" placeholder="الصق سكربت Lua/Luau أو رابط raw أو loadstring(game:HttpGet(...))"></textarea><small id="count">0 / 800000</small>
-<input type="file" id="f" accept=".lua,.luau,.txt">
-<select id="m"><option value="7" selected>v1.6: فك تعبيرات المتغيرات + loadstring + bit32 + table.concat</option><option value="6">v1.2: كل المحركات + كل الطبقات + الروابط</option><option value="0">تلقائي: يتعرف على التشفير ويختار</option><option value="1">1 - ترتيب الكود</option><option value="2">2 - فك النصوص والأرقام</option>
-<option value="3">3 - فك طبقات loadstring</option><option value="4">4 - أقصى: كشف base64 و XOR والثوابت</option><option value="5">5 - Sandbox: تشغيل معزول ولقط الطبقات والسلوك</option></select>
-<button id="go">فك التشفير</button><button type="button" id="clear">مسح الكل</button><p id="s" role="status"></p></section><section>
-<textarea id="o" readonly placeholder="الناتج"></textarea><button id="c">نسخ الناتج</button><button id="dl">تنزيل result.lua</button></section></main>
+<title>MARAWAN DEOBF</title><style>
+:root{color-scheme:dark;--bg:#1b1035;--box:#120a26;--line:#4b3a7a;--ink:#f4f0ff;--dim:#b3a6d9;--hi:#7cf5d0;--go:#ff5d8f}
+*{box-sizing:border-box}body{margin:auto;max-width:1200px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.6 Tahoma,sans-serif}
+h1{direction:ltr;text-align:center;font:900 clamp(26px,7vw,48px)/1.1 "Arial Black",sans-serif;color:var(--hi);text-shadow:4px 4px 0 var(--go);margin:16px 0 4px}
+.sub{text-align:center;color:var(--dim);margin:0 0 20px}
+main{display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}@media(min-width:850px){main{grid-template-columns:repeat(2,minmax(0,1fr))}}
+h2{font-size:17px;margin:0;display:flex;justify-content:space-between;gap:8px}small{color:var(--dim);font-weight:normal}
+textarea,select,button{width:100%;margin:6px 0;padding:12px;border:2px solid var(--line);border-radius:10px;background:var(--box);color:var(--ink);font:inherit}
+textarea{height:46vh;direction:ltr;text-align:left;font:13px/1.5 Consolas,monospace;resize:vertical;white-space:pre;tab-size:4}
+textarea.drop{border-color:var(--hi);border-style:dashed}
+button{cursor:pointer;font-weight:bold}#go{background:var(--go);border-color:var(--go);color:var(--bg);font-size:20px}
+button:disabled{opacity:.45;cursor:default}:focus-visible{outline:3px solid var(--hi)}
+.row{display:flex;gap:8px}#s{min-height:1.6em;color:var(--hi);margin:6px 0}#s.bad{color:var(--go)}
+#tags span{display:inline-block;border:1px solid var(--hi);border-radius:20px;padding:0 10px;margin:2px;direction:ltr;font-size:13px}
+</style></head><body>
+<h1>MARAWAN DEOBF</h1><p class="sub">فك تشفير سكربتات Lua و Luau</p>
+<main><section>
+<h2>السكربت <small id="count">0 / 800,000</small></h2>
+<textarea id="i" spellcheck="false" placeholder="الصق الكود أو رابط raw أو loadstring، أو اسحب الملف هنا"></textarea>
+<div class="row"><button id="pick">رفع ملف</button><button id="clear">مسح الكل</button></div>
+<input type="file" id="f" accept=".lua,.luau,.txt" hidden>
+<label for="mode">طريقة الفك</label>
+<select id="mode"><option value="7">كامل ونظيف (الأفضل)</option><option value="0">تلقائي</option><option value="5">تشغيل معزول مع السجل</option><option value="4">تحليل بدون تشغيل</option><option value="2">تنظيف سريع</option></select>
+<button id="go">فك التشفير</button>
+<div id="ask" hidden><p>تبي Dump؟ يشغّل السكربت بمعزل ويطلع اللي ينفك منه، وممكن ياخذ لين 17 دقيقة.</p>
+<div class="row"><button id="yes">إيه، Dump كامل</button><button id="no">لا، فك سريع</button></div></div>
+</section><section>
+<h2>الناتج <small id="info"></small></h2>
+<textarea id="o" readonly spellcheck="false" placeholder="الناتج يظهر هنا"></textarea>
+<div class="row"><button id="c">نسخ</button><button id="dl">تنزيل</button><button id="again">فكه مرة ثانية</button></div>
+<p id="s" role="status"></p><div id="tags"></div>
+</section></main>
 <script>
-const $=id=>document.getElementById(id);
-async function load(x){if(!x)return;if(x.size>800000){$('s').textContent='الملف أكبر من 800KB';return}$('i').value=await x.text();$('d').textContent=x.name;count()}\nfunction count(){$('count').textContent=$('i').value.length.toLocaleString()+' / 800000'}\n$('i').addEventListener('input',count);$('clear').onclick=()=>{$('i').value='';$('o').value='';$('s').textContent='';$('d').textContent='ارفع ملف أو اسحبه هنا';count()};
-$('f').onchange=()=>load($('f').files[0]);
-document.ondragover=e=>e.preventDefault();document.ondrop=e=>{e.preventDefault();load(e.dataTransfer.files[0])};
-$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('o').value]));a.download='result.lua';a.click()};
-$('c').onclick=async()=>{try{await navigator.clipboard.writeText($('o').value);$('s').textContent='تم نسخ الناتج'}catch(e){$('o').select();document.execCommand('copy');$('s').textContent='تم النسخ'}};
-$('go').onclick=async()=>{$('s').textContent='جاري الفك...';$('go').disabled=true;$('o').value='';
-try{const r=await fetch('/api?json=1',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('i').value,mode:+$('m').value})});
-const d=await r.json();if(!r.ok)throw d.error;$('o').value=d.code;$('s').textContent='الكشف: '+d.detected.join(', ')+' | '+d.note}
-catch(e){$('o').value=$('i').value;$('s').textContent='فشل الفك: '+(typeof e=='string'?e:'تأكد من حجم الملف والاتصال')}
-$('go').disabled=false};
-</script></html>'''
+const $=id=>document.getElementById(id),MAX=800000;
+let ctl=null;
+function say(t,bad){$('s').textContent=t;$('s').className=bad?'bad':''}
+function sync(){const n=$('i').value.length,has=!!$('o').value;$('count').textContent=n.toLocaleString('en')+' / '+MAX.toLocaleString('en');
+for(const id of ['c','dl','again'])$(id).disabled=!has;$('info').textContent=has?$('o').value.split(String.fromCharCode(10)).length+' سطر':''}
+function save(){try{localStorage.setItem('draft',$('i').value)}catch(e){}}
+async function load(x){if(!x)return;if(x.size>MAX)return say('الملف أكبر من 800KB',true);$('i').value=await x.text();say('تم تحميل '+x.name);save();sync()}
+$('pick').onclick=()=>$('f').click();$('f').onchange=()=>{load($('f').files[0]);$('f').value=''};
+document.ondragover=e=>{e.preventDefault();$('i').classList.add('drop')};
+document.ondragleave=()=>$('i').classList.remove('drop');
+document.ondrop=e=>{e.preventDefault();$('i').classList.remove('drop');load(e.dataTransfer.files[0])};
+$('i').oninput=()=>{save();sync()};
+$('clear').onclick=()=>{if(ctl)ctl.abort();$('i').value='';$('o').value='';$('tags').textContent='';say('');save();sync()};
+$('again').onclick=()=>{$('i').value=$('o').value;save();sync();run()};
+$('c').onclick=async()=>{try{await navigator.clipboard.writeText($('o').value)}catch(e){$('o').select();document.execCommand('copy')}say('تم النسخ')};
+$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('o').value]));a.download='result.lua';a.click();URL.revokeObjectURL(a.href)};
+async function run(){
+if(ctl){ctl.abort();return}
+const code=$('i').value;if(!code.trim())return say('الصق السكربت أول',true);
+if(code.length>MAX)return say('السكربت أكبر من 800KB',true);
+ctl=new AbortController();const t0=Date.now();$('go').textContent='إلغاء';$('o').value='';$('tags').textContent='';sync();
+const timer=setInterval(()=>say('جاري الفك... '+Math.round((Date.now()-t0)/1000)+' ثانية'),500);say('جاري الفك...');
+try{const r=await fetch('/api?json=1',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,mode:+$('mode').value}),signal:ctl.signal});
+const d=await r.json().catch(()=>({}));if(!r.ok||!d.code)throw new Error(d.error||'السيرفر رجع خطأ '+r.status);
+clearInterval(timer);$('o').value=d.code;say(d.note);
+for(const x of d.detected){const e=document.createElement('span');e.textContent=x;$('tags').append(e)}}
+catch(e){clearInterval(timer);say(e.name=='AbortError'?'تم الإلغاء':e.message,true)}
+ctl=null;$('go').textContent='فك التشفير';sync()}
+let job=null;
+async function dump(){
+$('ask').hidden=true;const code=$('i').value;$('o').value='';$('tags').textContent='';sync();say('يبدأ الـ Dump...');
+try{const r=await fetch('/dump',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+const d=await r.json();if(!r.ok)return say(d.error,true);try{localStorage.setItem('job',d.id)}catch(e){}watch(d.id)}catch(e){say('تعذر الاتصال بالسيرفر',true)}}
+async function watch(id){
+job=id;$('go').textContent='إيقاف الـ Dump';let fails=0;
+while(job==id){
+try{const r=await fetch('/dump/'+id);const d=await r.json();if(!r.ok){say(d.error,true);break}fails=0;
+if(d.done){$('o').value=d.code;say(d.note);break}
+say('Dump شغال: '+Math.floor(d.seconds/60)+' دقيقة و'+d.seconds%60+' ثانية، جمع '+Math.round(d.size/1024)+'KB')}
+catch(e){if(++fails>5){say('انقطع الاتصال',true);break}}
+await new Promise(f=>setTimeout(f,2000))}
+if(job==id){job=null;try{localStorage.removeItem('job')}catch(e){}$('go').textContent='فك التشفير';sync()}}
+$('go').onclick=()=>{if(job){fetch('/dump/'+job,{method:'DELETE'});return}if(ctl){ctl.abort();return}
+if(!$('i').value.trim())return say('الصق السكربت أول',true);$('ask').hidden=false};
+$('yes').onclick=()=>{if(!job&&!ctl)dump()};
+$('no').onclick=()=>{$('ask').hidden=true;run()};
+try{const old=localStorage.getItem('job');if(old)watch(old)}catch(e){}
+document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key=='Enter')run()};
+try{$('i').value=localStorage.getItem('draft')||''}catch(e){}
+sync();
+</script></body></html>'''
 
 @app.get('/')
 def home():
@@ -916,8 +1327,82 @@ def selftest():
     ok = 'LAYER' in out and 'print(3)' in out
     return Response(('SANDBOX OK\n' if ok else 'SANDBOX FAILED\n') + out, mimetype='text/plain')
 
+# ---------- Dump jobs: long sandbox run in the background ----------
+DUMP_LIMIT = 17 * 60
+JOBS = {}
+
+def limited():
+    now = time.time()
+    with LOCK:
+        if len(HITS) > 5000: HITS.clear()
+        recent = [x for x in HITS.get(request.remote_addr, []) if now - x < 60]
+        if len(recent) >= 15: return True
+        HITS[request.remote_addr] = recent + [now]
+    return False
+
+def dump_worker(job, code):
+    try:
+        static = deobfuscate(code, 4)['code']
+        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as log:
+            src.write(luau_to_lua(code).encode('utf-8')); src.seek(0)
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), SANDBOX_DUMP='1', SANDBOX_TIMEOUT=str(DUMP_LIMIT))
+            proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--sandbox'], stdin=src, stdout=log, stderr=subprocess.DEVNULL, env=env)
+            end = 'انتهى السكربت'
+            while proc.poll() is None:
+                if job['stop'] or time.time() - job['start'] > DUMP_LIMIT:
+                    end = 'تم الإيقاف' if job['stop'] else 'خلصت ال17 دقيقة'
+                    proc.kill(); proc.wait(); break
+                job['size'] = os.fstat(log.fileno()).st_size
+                time.sleep(1)
+            if proc.returncode and end == 'انتهى السكربت': end = 'المحرك وقف بخطأ (غالبا الذاكرة)'
+            log.seek(0); text = log.read(8_000_000).decode('utf-8', 'replace')
+        layers = list(dict.fromkeys(re.findall(r'--\[\[LAYER\]\]\n(.*?)\n--\[\[END\]\]', text, re.S)))
+        strings = re.findall(r'^--\[\[STR\]\] (.*)$', text, re.M)
+        behaviour = re.sub(r'--\[\[LAYER\]\]\n.*?\n--\[\[END\]\]\n?|^--\[\[STR\]\].*\n?', '', text, flags=re.S | re.M).strip()
+        parts = ['-- DUMP BY MARAWAN | ' + end]
+        for n, layer in enumerate(layers[-10:], 1):
+            try: layer = pretty(simplify(lex(layer)))
+            except Exception: pass
+            parts.append(f'-- ===== طبقة {n} =====\n{layer}')
+        if behaviour: parts.append('-- ===== سلوك السكربت وقت التشغيل =====\n' + behaviour)
+        if strings: parts.append('-- ===== نصوص انفكت وقت التشغيل =====\n' + '\n'.join('-- ' + x for x in strings))
+        parts.append('-- ===== التحليل الثابت =====\n' + static)
+        job['note'] = f'{end}. طبقات: {len(layers)}، نصوص: {len(strings)}'
+        job['code'] = '\n\n'.join(parts)
+    except Exception as e:
+        job['note'], job['code'] = 'فشل الـ Dump: ' + why(e), code
+    finally:
+        job['done'] = True
+
+@app.post('/dump')
+def dump_start():
+    if limited(): return jsonify(error='طلبات كثيرة، انتظر دقيقة'), 429
+    code = (request.get_json(silent=True) or {}).get('code')
+    if not isinstance(code, str) or not code.strip(): return jsonify(error='الصق السكربت أول'), 400
+    if len(code) > 800_000: return jsonify(error='الملف أكبر من 800KB'), 400
+    link = LINK.match(code)
+    if link:
+        try: code = fetch(link.group(1))
+        except Exception as e: return jsonify(error=f'ما قدرت أجيب الرابط: {why(e)}'), 400
+    with LOCK:
+        for k in [k for k, j in JOBS.items() if j['done'] and time.time() - j['start'] > 3600]: del JOBS[k]
+        if any(not j['done'] for j in JOBS.values()): return jsonify(error='فيه Dump شغال الحين، جرب بعد شوي'), 429
+        if len(JOBS) >= 5: JOBS.pop(next(iter(JOBS)))
+        key = secrets.token_urlsafe(16)
+        job = JOBS[key] = {'start': time.time(), 'size': 0, 'done': False, 'stop': False}
+    threading.Thread(target=dump_worker, args=(job, code), daemon=True).start()
+    return jsonify(id=key)
+
+@app.route('/dump/<key>', methods=['GET', 'DELETE'])
+def dump_status(key):
+    job = JOBS.get(key)
+    if not job: return jsonify(error='المهمة غير موجودة (يمكن السيرفر أعاد التشغيل)'), 404
+    if request.method == 'DELETE': job['stop'] = True
+    return jsonify(done=job['done'], seconds=int(time.time() - job['start']), size=job['size'], code=job.get('code'), note=job.get('note'))
+
 @app.post('/api')
 def api():
+    if limited(): return jsonify(error='طلبات كثيرة، انتظر دقيقة'), 429
     data = request.get_json(silent=True) or {}
     code, mode = data.get('code'), data.get('mode', 4)
     if not isinstance(code, str) or not code.strip(): return jsonify(error='الصق السكربت الأول'), 400
