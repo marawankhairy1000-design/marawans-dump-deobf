@@ -1,7 +1,6 @@
 """MARAWAN DEOBF WEBSITE v1.3 - Lua deobfuscator (static folding + sandbox).
 CHANGELOG: Render deploy; sandbox timeout/env/import guard, debug/Vector3/Color3 stubs, time budget;
-string/math folding (sub/len/rep/byte, floor/ceil/abs/fmod/pow/sqrt), local constant propagation;
-eval() removed; 20 passes; bytecode detection; more URL forms, 8 links, per-host limit;
+string/math folding; eval() removed; 20 passes; bytecode detection; more URL forms, 8 links, per-host limit;
 /api?json=1; TTL cache; mode validation; ROT13 and XOR 0xAA; raw sandbox log.
 """
 import base64, codecs, hashlib, http.client, time, ipaddress, os, re, subprocess, sys, urllib.parse
@@ -58,22 +57,57 @@ def number(v):
 ARITH = {'+','-','*','/','%','^','//'}
 
 def fold_numbers(t):
+    """Solve constant maths: nested ( ), + - * / // % ^ and unary minus."""
+    before = {None,'(',',','[','{','=',';','return','and','or','then','do','else','==','~=','<','>','<=','>=','..','if','while','elseif','until','in'}
+    after = {None,')',',',']','}',';','and','or','then','do','end','else','elseif','until','==','~=','<','>','<=','>=','..'}
+    def sym(i): return t[i][1] if i < len(t) and t[i][0] != 'str' else None
+    def chain(i, ops, sub, depth):
+        v, i = sub(i, depth)
+        while sym(i) in ops:
+            op = sym(i); r, i = sub(i + 1, depth)
+            if op == '+': v += r
+            elif op == '-': v -= r
+            elif op == '*': v *= r
+            elif op == '/': v /= r
+            elif op == '//': v //= r
+            else: v %= r
+            if abs(v) >= 2**53: raise ValueError
+        return v, i
+    def add(i, d): return chain(i, ('+','-'), mul, d)
+    def mul(i, d): return chain(i, ('*','/','//','%'), unary, d)
+    def unary(i, d):
+        if d > 60: raise ValueError
+        if sym(i) == '-':
+            v, i = unary(i + 1, d + 1); return -v, i
+        v, i = atom(i, d)
+        if sym(i) == '^':
+            e, i = unary(i + 1, d + 1)
+            if abs(e) > 64 or abs(v) > 1e6: raise ValueError
+            v = v ** e
+            if isinstance(v, complex) or abs(v) >= 2**53: raise ValueError
+        return v, i
+    def atom(i, d):
+        if sym(i) == '(':
+            v, i = add(i + 1, d + 1)
+            if sym(i) != ')': raise ValueError
+            return v, i + 1
+        if i < len(t) and t[i][0] == 'num': return number(t[i][1]), i + 1
+        raise ValueError
     out, i = [], 0
     while i < len(t):
-        w = t[i:i+5]
-        if (len(w) == 5 and w[0][1] == '(' and w[4][1] == ')' and w[1][0] == w[3][0] == 'num'
-                and w[2][1] in ('+','-','*','%')
-                and not (out and (out[-1][0] == 'str' or out[-1][0] == 'name' and out[-1][1] not in KEYWORDS or out[-1][1] in (')',']')))):
+        prev = None if not out else (out[-1][1] if out[-1][0] != 'str' else '"')
+        if prev in before and (t[i][0] == 'num' or sym(i) in ('(', '-')):
             try:
-                a, b, op = number(w[1][1]), number(w[3][1]), w[2][1]
-                r = a+b if op=='+' else a-b if op=='-' else a*b if op=='*' else a%b
-                if abs(r) < 2**53:
-                    out += [('sym','-'), ('num',str(-r))] if r < 0 else [('num',str(r))]
-                    i += 5; continue
-            except (ValueError, ZeroDivisionError, OverflowError): pass
+                v, j = add(i, 0)
+                nxt = None if j >= len(t) else (t[j][1] if t[j][0] != 'str' else '"')
+                ends = nxt in after or j < len(t) and t[j][0] == 'name'
+                if j - i > 1 and ends and v == int(v):
+                    v = int(v)
+                    out += [('sym','-'), ('num', str(-v))] if v < 0 else [('num', str(v))]
+                    i = j; continue
+            except (ValueError, ZeroDivisionError, OverflowError, RecursionError): pass
         out.append(t[i]); i += 1
     return out
-
 def evaluate(items):
     """Precedence evaluator for num (+ - * %) num ... ; no eval()."""
     total, sign, term, op = 0, 1, items[0], None
@@ -86,12 +120,11 @@ def evaluate(items):
     return total + sign * term
 
 def fold_string_ops(t):
-    """Constant string.sub/len/rep/byte and math.floor/ceil/abs/fmod/pow/sqrt calls."""
+    """Constant string.sub/len/rep and math.floor/ceil/abs calls."""
     out, i = [], 0
     while i < len(t):
         w = [x[1] for x in t[i:i+4]]
-        if (len(w) == 4 and w[0] in ('string','math') and w[1] == '.' and w[3] == '('
-                and not (out and out[-1][1] in ('.', ':'))):
+        if len(w) == 4 and w[0] in ('string','math') and w[1] == '.' and w[3] == '(' and not (out and out[-1][1] in ('.', ':')):
             j, args = i + 4, []
             while j + 1 < len(t) and t[j][0] in ('str','num'):
                 args.append(t[j]); j += 1
@@ -102,65 +135,17 @@ def fold_string_ops(t):
                     v = [x[1] if x[0] == 'str' else number(x[1]) for x in args]
                     name, r = w[0] + '.' + w[2], None
                     if name == 'string.sub' and args[0][0] == 'str' and len(v) in (2, 3):
-                        n = len(v[0]); a = v[1]; b = v[2] if len(v) == 3 else -1
+                        n = len(v[0]); a, b = v[1], v[2] if len(v) == 3 else -1
                         a = max(a + n + 1 if a < 0 else a, 1); b = min(b + n + 1 if b < 0 else b, n)
                         r = ('str', v[0][a-1:max(b, 0)])
-                    elif name == 'string.len' and args[0][0] == 'str':
-                        r = ('num', str(len(v[0])))
-                    elif name == 'string.rep' and len(v) == 2 and args[0][0] == 'str' and 0 <= v[1] <= 1000 and len(v[0]) <= 1000:
-                        r = ('str', v[0] * int(v[1]))
-                    elif name == 'string.byte' and args[0][0] == 'str' and len(v) in (1, 2):
-                        pos = int(v[1]) if len(v) == 2 else 1
-                        if 1 <= pos <= len(v[0]):
-                            r = ('num', str(ord(v[0][pos-1])))
-                    elif name == 'math.floor' and len(v) == 1 and args[0][0] == 'num' and v[0] >= 0:
-                        r = ('num', str(int(v[0])))
-                    elif name == 'math.ceil' and len(v) == 1 and args[0][0] == 'num' and v[0] >= 0:
-                        r = ('num', str(int(v[0]) + (1 if v[0] != int(v[0]) else 0)))
-                    elif name == 'math.abs' and len(v) == 1 and args[0][0] == 'num':
-                        r = ('num', str(abs(v[0])))
-                    elif name == 'math.fmod' and len(v) == 2 and args[0][0] == 'num' and args[1][0] == 'num' and v[0] >= 0 and v[1] > 0:
-                        r = ('num', str(v[0] % v[1]))
-                    elif name == 'math.pow' and len(v) == 2 and args[0][0] == 'num' and args[1][0] == 'num':
-                        val = v[0] ** v[1]
-                        if abs(val) < 2**53 and (isinstance(val, int) or (isinstance(val, float) and val.is_integer())):
-                            r = ('num', str(int(val)))
-                    elif name == 'math.sqrt' and len(v) == 1 and args[0][0] == 'num' and v[0] >= 0:
-                        val = v[0] ** 0.5
-                        if isinstance(val, float) and val.is_integer():
-                            r = ('num', str(int(val)))
-                    if r:
-                        out.append(r); i = j + 1; continue
-                except (ValueError, TypeError, OverflowError, IndexError): pass
+                    elif name == 'string.len' and args[0][0] == 'str': r = ('num', str(len(v[0])))
+                    elif name == 'string.rep' and len(v) == 2 and args[0][0] == 'str' and 0 <= v[1] <= 1000 and len(v[0]) <= 1000: r = ('str', v[0] * v[1])
+                    elif name in ('math.floor','math.ceil','math.abs') and len(v) == 1 and args[0][0] == 'num' and v[0] >= 0:
+                        r = ('num', str(int(v[0]) + (name == 'math.ceil' and v[0] != int(v[0]))) if name != 'math.abs' else args[0][1])
+                    if r: out.append(r); i = j + 1; continue
+                except (ValueError, TypeError, OverflowError): pass
         out.append(t[i]); i += 1
     return out
-
-def propagate_locals(t):
-    """Substitute `local x = <str|num>` at its only rvalue use site."""
-    for _ in range(10):
-        changed = False
-        for i in range(len(t) - 3):
-            if not (t[i][1] == 'local' and t[i+1][0] == 'name' and t[i+2][1] == '='
-                    and t[i+3][0] in ('str', 'num')):
-                continue
-            name, val = t[i+1][1], t[i+3]
-            if name in KEYWORDS: continue
-            if i + 4 < len(t) and t[i+4][1] in ('+','-','*','/','%','^','//','..','and','or',','):
-                continue
-            uses = [k for k, x in enumerate(t) if x == ('name', name) and k != i + 1]
-            if len(uses) != 1: continue
-            use = uses[0]
-            if use <= i + 3: continue
-            if use + 1 < len(t) and t[use+1][1] in ('=', '[', '.', ':'):
-                continue
-            if any(t[k][1] in ('local', 'for') and k + 1 < len(t) and t[k+1] == ('name', name)
-                   for k in range(i + 4, use)):
-                continue
-            new_t = [val if k == use else x for k, x in enumerate(t)
-                     if k not in (i, i + 1, i + 2, i + 3)]
-            t = new_t; changed = True; break
-        if not changed: break
-    return t
 
 def fold_math(t):
     """bit32.bxor(1,2) and sums such as 100+4*2 between delimiters -> one number."""
@@ -441,8 +426,8 @@ def deobfuscate(src, mode):
     t, layers = lex(src), 0
     for _ in range(20 if mode >= 3 else 1):
         before = t
-        if mode >= 2: t = fold_concat(inline_tables(fold_char(fold_numbers(t))))
-        if mode >= 7: t = fold_concat(fold_string_ops(fold_strings(fold_char(fold_math(propagate_locals(t))))))
+        if mode >= 2: t = fold_concat(inline_tables(fold_char(fold_math(fold_numbers(t)))))
+        if mode >= 7: t = fold_concat(fold_string_ops(fold_strings(fold_char(fold_math(t)))))
         inner = unwrap(t) if mode >= 3 else None
         if inner is not None: t, layers = inner, layers + 1
         if mode >= 7:
@@ -647,6 +632,7 @@ def follow_links(result, mode, seen=None, depth=0):
         if url in seen or len(seen) >= (8 if deep else 4) or sum(urllib.parse.urlsplit(u).netloc == urllib.parse.urlsplit(url).netloc for u in seen) >= 2: continue
         seen.add(url)
         try:
+            # v1.2 runs the first linked script in the sandbox too, then follows its links once more
             inner = deobfuscate(fetch(url), mode if deep and len(seen) == 1 else 4)
             if deep and depth < 2: inner = follow_links(inner, mode, seen, depth + 1)
             result['code'] += f'\n\n-- ===== From link: {url} =====\n' + inner['code']
@@ -668,8 +654,8 @@ def fetch(url):
             if r.status in (301, 302, 303, 307, 308):
                 url = urllib.parse.urljoin(url, r.headers.get('Location', '')); continue
             if r.status != 200: raise ValueError(f'HTTP {r.status}')
-            data = r.read(800_001)
-            if len(data) > 800_000: raise ValueError('too big')
+            data = r.read(3_000_001)
+            if len(data) > 3_000_000: raise ValueError('الملف أكبر من 3MB')
             if data.startswith(b'\x1bLua'): return '-- bytecode payload, cannot decode statically'
             return data.decode('utf-8', 'replace')
         finally: c.close()
@@ -684,6 +670,10 @@ def deobfuscate(src, mode):
     key = hashlib.sha256(f'{src}:{mode}'.encode('utf-8', 'replace')).hexdigest()
     hit = CACHE.get(key)
     if hit and time.time() - hit[1] < 300: return dict(hit[0])
+    if len(src) > 500_000:  # too heavy for the folding passes on a small server
+        detected = [n for n, p in SIGNS if re.search(p, src)] or ['غير معروف']
+        return {'links': [], 'code': src, 'detected': detected,
+                'note': f'السكربت حجمه {len(src)//1000}KB: جبته زي ما هو ومش مفكوك. الحجم ده غالبا VM، والموقع ما بيفكهاش.'}
     result = _deobfuscate(src, mode)
     if len(CACHE) >= 50: CACHE.pop(min(CACHE, key=lambda k: CACHE[k][1]), None)
     CACHE[key] = (dict(result), time.time())
