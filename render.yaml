@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: marawan-deobf
+    runtime: python
+    plan: free
+    buildCommand: |
+      apt-get update && apt-get install -y build-essential liblua5.1-0-dev
+      pip install -r requirements.txt
+    startCommand: gunicorn -w 2 -b 0.0.0.0:$PORT --timeout 90 --preload app:app
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: SANDBOX_TIMEOUT
+        value: "20"
+      - key: PYTHON_VERSION
+        value: "3.11.9"
