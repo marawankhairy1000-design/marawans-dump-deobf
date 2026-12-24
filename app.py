@@ -1,4 +1,4 @@
-"""MARAWAN DEOBF WEBSITE v1.3 - Lua deobfuscator (static folding + sandbox).
+"""MARAWAN DEOBF WEBSITE v1.6 - Lua deobfuscator (static folding + sandbox).
 CHANGELOG: Render deploy; sandbox timeout/env/import guard, debug/Vector3/Color3 stubs, time budget;
 string/math folding; eval() removed; 20 passes; bytecode detection; more URL forms, 8 links, per-host limit;
 /api?json=1; TTL cache; mode validation; ROT13 and XOR 0xAA; raw sandbox log.
@@ -169,6 +169,89 @@ def fold_math(t):
         out.append(t[i]); i += 1
     return out
 
+
+def fold_table_concat(t):
+    """Fold table.concat({constant strings}, separator) without executing Lua."""
+    out, i = [], 0
+    while i < len(t):
+        if (i + 5 < len(t) and [x[1] for x in t[i:i+4]] == ['table', '.', 'concat', '(']
+                and t[i+4][1] == '{' and not (out and out[-1][1] in ('.', ':'))):
+            j, values = i + 5, []
+            valid = True
+            while j < len(t) and t[j][1] != '}':
+                if t[j][0] != 'str':
+                    valid = False
+                    break
+                values.append(t[j][1]); j += 1
+                if j < len(t) and t[j][1] in (',', ';'):
+                    j += 1
+                    continue
+                if j < len(t) and t[j][1] == '}':
+                    break
+                valid = False
+                break
+            if valid and j < len(t) and t[j][1] == '}':
+                j += 1
+                sep = ''
+                if j < len(t) and t[j][1] == ',' and j + 2 < len(t) and t[j+1][0] == 'str' and t[j+2][1] == ')':
+                    sep = t[j+1][1]; j += 3
+                elif j < len(t) and t[j][1] == ')':
+                    j += 1
+                else:
+                    out.append(t[i]); i += 1; continue
+                out.append(('str', sep.join(values)))
+                i = j
+                continue
+        out.append(t[i]); i += 1
+    return out
+
+
+def fold_bit32(t):
+    """Fold constant bit32 operations with one or more numeric arguments."""
+    funcs = {
+        'band': lambda a, b: a & b,
+        'bor': lambda a, b: a | b,
+        'bxor': lambda a, b: a ^ b,
+    }
+    out, i = [], 0
+    while i < len(t):
+        if (i + 4 < len(t) and t[i][1] == 'bit32' and t[i+1][1] == '.'
+                and t[i+2][1] in (*funcs, 'bnot', 'lshift', 'rshift')
+                and t[i+3][1] == '(' and not (out and out[-1][1] in ('.', ':'))):
+            name, j, args, expect = t[i+2][1], i+4, [], True
+            while j < len(t) and len(args) < 8:
+                if t[j][0] != 'num':
+                    expect = False; break
+                try: args.append(number(t[j][1]))
+                except (ValueError, OverflowError): expect = False; break
+                j += 1
+                if j < len(t) and t[j][1] == ',':
+                    j += 1
+                    continue
+                break
+            if expect and j < len(t) and t[j][1] == ')' and args:
+                try:
+                    if name in funcs and len(args) >= 2:
+                        value = args[0]
+                        for n in args[1:]: value = funcs[name](value, n)
+                    elif name == 'bnot' and len(args) == 1:
+                        value = ~args[0]
+                    elif name == 'lshift' and len(args) == 2:
+                        value = (args[0] << max(0, min(31, int(args[1]))))
+                    elif name == 'rshift' and len(args) == 2:
+                        value = (args[0] & 0xFFFFFFFF) >> max(0, min(31, int(args[1])))
+                    else:
+                        value = None
+                    if value is not None:
+                        out.append(('num', str(value & 0xFFFFFFFF)))
+                        i = j + 1
+                        continue
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        out.append(t[i]); i += 1
+    return out
+
+
 def fold_char(t):
     out, i = [], 0
     while i < len(t):
@@ -302,29 +385,93 @@ def fold_strings(t):
         out.append(t[i]); i += 1
     return out
 
+def _constant_string_expr(tokens):
+    """Evaluate a deliberately small, side-effect-free subset of Lua string expressions."""
+    if not tokens:
+        return None
+    t = tokens
+    # Resolve nested compile-time operations, but never execute user Lua.
+    for _ in range(8):
+        before = t
+        t = fold_concat(fold_table_concat(fold_string_ops(
+            fold_strings(fold_char(fold_bit32(fold_math(fold_numbers(t))))))))
+        if t == before:
+            break
+    if len(t) == 1 and t[0][0] == 'str':
+        return t[0][1]
+    return None
+
+
 def expand_loads(t):
-    """Open loadstring("...") anywhere, including through local s = "..." loadstring(s)."""
-    consts, counts = {}, {}
-    for i, (k, v) in enumerate(t):
-        if k == 'name': counts[v] = counts.get(v, 0) + 1
-        if v == 'local' and i+3 < len(t) and t[i+2][1] == '=' and t[i+3][0] == 'str':
-            consts[t[i+1][1]] = t[i+3][1]
+    """Resolve safe constant locals and open literal/constant loadstring payloads."""
+    # Only propagate locals whose identifier appears exactly twice (declaration + one use),
+    # and whose RHS is a statically evaluable string expression.
+    counts = {}
+    for k, v in t:
+        if k == 'name':
+            counts[v] = counts.get(v, 0) + 1
+
+    consts = {}
+    for i in range(len(t) - 3):
+        if t[i][1] != 'local' or t[i+1][0] != 'name' or t[i+2][1] != '=':
+            continue
+        name = t[i+1][1]
+        if counts.get(name) != 2:
+            continue
+        j, depth = i + 3, 0
+        while j < len(t):
+            k, v = t[j]
+            if k != 'str':
+                if v in ('(', '[', '{'): depth += 1
+                elif v in (')', ']', '}'): depth = max(0, depth - 1)
+                if depth == 0 and (v == ';' or v in ('local', 'return', 'if', 'for', 'while', 'function')):
+                    break
+            j += 1
+        value = _constant_string_expr(t[i+3:j])
+        if value is not None:
+            consts[name] = value
+
+    # Replace only the single safe use of a propagated local.
+    if consts:
+        replaced = set()
+        out = []
+        for i, item in enumerate(t):
+            if item[0] == 'name' and item[1] in consts and item[1] not in replaced:
+                # Do not rewrite declaration, field names, labels, or assignment targets.
+                if i >= 2 and t[i-1][1] == '=' and t[i-2][1] == 'local':
+                    out.append(item); continue
+                if i + 1 < len(t) and t[i+1][1] == '=':
+                    out.append(item); continue
+                if i and t[i-1][1] in ('.', ':'):
+                    out.append(item); continue
+                out.append(('str', consts[item[1]]))
+                replaced.add(item[1])
+            else:
+                out.append(item)
+        t = out
+
     out, i, opened = [], 0, 0
     while i < len(t):
-        if (t[i][1] in ('loadstring', 'load') and i+3 < len(t) and t[i+1][1] == '(' and t[i+3][1] == ')'
+        if (t[i][1] in ('loadstring', 'load') and i+3 < len(t)
+                and t[i+1][1] == '(' and t[i+3][1] == ')'
                 and not (out and out[-1][1] in ('.', ':', 'function'))):
             arg = t[i+2]
-            code = arg[1] if arg[0] == 'str' else consts.get(arg[1]) if counts.get(arg[1]) == 2 else None
+            code = arg[1] if arg[0] == 'str' else None
             if code is not None and code[:1] != '\x1b':
                 inner = lex(code)
-                depth = sum((x[1] in ('(', '[', '{')) - (x[1] in (')', ']', '}')) for x in inner if x[0] == 'sym')
+                depth = sum((x[1] in ('(', '[', '{')) - (x[1] in (')', ']', '}'))
+                            for x in inner if x[0] == 'sym')
                 if inner and depth == 0:
                     if out and (out[-1][0] in ('num','str') or out[-1][1] in (')',']','}','end')
                                 or out[-1][0] == 'name' and out[-1][1] not in KEYWORDS):
                         out.append(('sym', ';'))
-                    out += [('sym','('), ('name','function'), ('sym','('), ('sym','...'), ('sym',')'), *inner, ('name','end'), ('sym',')')]
-                    i += 4; opened += 1; continue
-        out.append(t[i]); i += 1
+                    out += [('sym','('), ('name','function'), ('sym','('), ('sym','...'),
+                            ('sym',')'), *inner, ('name','end'), ('sym',')')]
+                    i += 4
+                    opened += 1
+                    continue
+        out.append(t[i])
+        i += 1
     return out, opened
 
 def peel(t):
@@ -418,20 +565,65 @@ def hidden_strings(strings):
                 if d != s and re.search(r'https?://|\bfunction\b|\blocal \w|GetService', d): found.append(f'{label}: ' + quote(d[:2000]))
     return list(dict.fromkeys(found))[:200]
 
+
+def _looks_like_lua(text):
+    if not text or len(text) < 8:
+        return False
+    hits = len(re.findall(r'\b(function|local|return|if|then|end|for|while|game|GetService|loadstring|print)\b', text))
+    symbols = sum(text.count(x) for x in ('=', '(', ')', '.', ';'))
+    return hits >= 1 and symbols >= 2 and sum(c.isprintable() or c in '\r\n\t' for c in text) / len(text) > .92
+
+def decode_encoded_literals(tokens):
+    """Decode common encoded Lua source literals only when the result looks like code."""
+    out = []
+    for kind, value in tokens:
+        if kind != 'str' or not isinstance(value, str) or len(value) < 12:
+            out.append((kind, value)); continue
+        candidates = []
+        # Base64
+        if len(value) % 4 == 0 and re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', value):
+            try:
+                raw = base64.b64decode(value, validate=True)
+                candidates.append(raw.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        # Hexadecimal byte strings
+        compact = value.removeprefix('0x').removeprefix('0X')
+        if len(compact) >= 16 and len(compact) % 2 == 0 and re.fullmatch(r'[0-9a-fA-F]+', compact):
+            try: candidates.append(bytes.fromhex(compact).decode('utf-8'))
+            except (ValueError, UnicodeDecodeError): pass
+        # Reversal and ROT13 are common lightweight wrappers
+        candidates.extend((value[::-1], codecs.encode(value, 'rot13')))
+        # Single-byte XOR: accept only a strong Lua-source match
+        if not value.startswith(('http://', 'https://')):
+            raw = value.encode('latin-1', 'ignore')
+            if len(raw) <= 12000:
+                for key in range(1, 256):
+                    try: decoded = bytes(b ^ key for b in raw).decode('utf-8')
+                    except UnicodeDecodeError: continue
+                    if _looks_like_lua(decoded):
+                        candidates.append(decoded); break
+        decoded = next((x for x in candidates if x != value and _looks_like_lua(x)), None)
+        out.append(('str', decoded) if decoded is not None else (kind, value))
+    return out
+
 def deobfuscate(src, mode):
     detected = [n for n, p in SIGNS if re.search(p, src)]
     if mode == 0:  # auto: run the sandbox whenever the text shows runtime encoding
         simple = set(detected) <= {'string.char', 'Escaped strings'} and 'load' not in src
         mode = 4 if simple and detected else 5
-    t, layers = lex(src), 0
+    t, layers, passes = lex(src), 0, 0
     for _ in range(20 if mode >= 3 else 1):
         before = t
-        if mode >= 2: t = fold_concat(inline_tables(fold_char(fold_math(fold_numbers(t)))))
-        if mode >= 7: t = fold_concat(fold_string_ops(fold_strings(fold_char(fold_math(t)))))
+        if mode >= 2:
+            t = decode_encoded_literals(t)
+            t = fold_concat(fold_table_concat(inline_tables(fold_char(fold_bit32(fold_math(fold_numbers(t)))))))
+        if mode >= 7: t = fold_concat(fold_table_concat(fold_string_ops(fold_strings(fold_char(fold_bit32(fold_math(t)))))))
         inner = unwrap(t) if mode >= 3 else None
         if inner is not None: t, layers = inner, layers + 1
         if mode >= 7:
             t, opened = expand_loads(t); layers += opened
+        if t != before: passes += 1
         if t == before: break
     strings = list(dict.fromkeys(v for k, v in t if k == 'str'))
     whiles = sum(v == 'while' for _, v in t)
@@ -444,7 +636,7 @@ def deobfuscate(src, mode):
         if hid: extra += ['', '-- Hidden strings:'] + ['-- ' + h for h in hid[:200]]
         names = [quote(s) for s in strings if readable(s)]
         if names: extra += ['', '-- Constants:'] + ['-- ' + s[:500] for s in names[:500]]
-    note = f'فكيت {layers} طبقة.'
+    note = f'تم تنفيذ {passes} جولة معالجة، واستخراج {layers} طبقة تحميل مؤكدة. الجولات ليست عدد طبقات التشفير.'
     if vm: note += ' السكربت ده محمي بـ VM: الناتج تنظيف وثوابت ظاهرة فقط، مش الكود الأصلي.'
     if mode >= 5:
         log = run_sandbox(src)
@@ -454,7 +646,7 @@ def deobfuscate(src, mode):
         layers_found = re.findall(r'--\[\[LAYER\]\]\n(.*?)\n--\[\[END\]\]', log, re.S)
         if layers_found:
             def opened(text):
-                tokens = fold_concat(fold_strings(fold_char(fold_math(lex(text)))))
+                tokens = fold_concat(fold_table_concat(fold_strings(fold_char(fold_bit32(fold_math(lex(text)))))))
                 return pretty(simplify(peel(expand_loads(inline_tables(tokens))[0])))
             shown = [opened(x) for x in dict.fromkeys(layers_found[:40])]
             shown = list(dict.fromkeys(shown))
@@ -463,7 +655,7 @@ def deobfuscate(src, mode):
             code = decoded if clean else decoded + '\n\n-- ===== Original (cleaned) =====\n' + code
             note += f' الـ Sandbox لقط {len(layers_found)} طبقة.'
         if not clean: extra += ['', '-- ===== Sandbox log =====', log]
-    if clean and re.search(r'\bload(string)?\s*\(', code): note += ' لسه فيه loadstring ما انفتحش: غالبا دالة فك الـ Sandbox ما قدرش يشغلها.'
+    if clean and re.search(r'\bload(string)?\s*\(', code): note += ' بقيت طبقة loadstring ديناميكية أو تعتمد على قيم وقت التشغيل ولم يمكن إثبات محتواها بالتحليل الساكن.'
     return {'links': links, 'code': code + '\n' + '\n'.join(extra), 'detected': detected or ['غير معروف'], 'note': note}
 
 # ---------- Sandbox engine: real Lua 5.1 in an isolated, time-limited process ----------
@@ -673,7 +865,7 @@ def deobfuscate(src, mode):
     if len(src) > 500_000:  # too heavy for the folding passes on a small server
         detected = [n for n, p in SIGNS if re.search(p, src)] or ['غير معروف']
         return {'links': [], 'code': src, 'detected': detected,
-                'note': f'السكربت حجمه {len(src)//1000}KB: جبته زي ما هو ومش مفكوك. الحجم ده غالبا VM، والموقع ما بيفكهاش.'}
+                'note': f'السكربت حجمه {len(src)//1000}KB: تم إرجاعه دون معالجة لتجنب استهلاك موارد السيرفر. جرّب تقسيمه.'}
     result = _deobfuscate(src, mode)
     if len(CACHE) >= 50: CACHE.pop(min(CACHE, key=lambda k: CACHE[k][1]), None)
     CACHE[key] = (dict(result), time.time())
@@ -681,7 +873,7 @@ def deobfuscate(src, mode):
 
 PAGE = '''<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MARAWAN DEOBF WEBSITE v1.3</title><style>
+<title>MARAWAN DEOBF WEBSITE v1.6</title><style>
 :root{--bg:#1b1035;--box:#120a26;--line:#4b3a7a;--ink:#f4f0ff;--hi:#7cf5d0;--go:#ff5d8f}
 *{box-sizing:border-box}body{margin:auto;max-width:1100px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.6 Tahoma,sans-serif}
 h1{direction:ltr;text-align:center;font:900 clamp(24px,6vw,46px)/1.1 "Arial Black",sans-serif;color:var(--hi);text-shadow:4px 4px 0 var(--go);margin:18px 0 24px}
@@ -693,23 +885,23 @@ button:disabled{opacity:.5}:focus-visible{outline:3px solid var(--hi)}
 #s{color:var(--hi);min-height:1.6em}
 @media(min-width:800px){main{display:grid;grid-template-columns:1fr 1fr;gap:16px}}
 </style>
-<h1>MARAWAN DEOBF WEBSITE v1.3</h1>
-<main><section><label id="d" for="f">ارفع ملف أو اسحبه هنا</label><textarea id="i" placeholder="الصق سكربت Lua أو رابط raw أو loadstring(game:HttpGet(...))"></textarea>
+<h1>MARAWAN DEOBF WEBSITE v1.6</h1>
+<main><section><label id="d" for="f">ارفع ملف أو اسحبه هنا</label><textarea id="i" maxlength="800000" placeholder="الصق سكربت Lua/Luau أو رابط raw أو loadstring(game:HttpGet(...))"></textarea><small id="count">0 / 800000</small>
 <input type="file" id="f" accept=".lua,.luau,.txt">
-<select id="m"><option value="7" selected>v1.3: كل اللي في v1.2 + فك النصوص المعكوسة وتغيير الحروف</option><option value="6">v1.2: كل المحركات + كل الطبقات + الروابط</option><option value="0">تلقائي: يتعرف على التشفير ويختار</option><option value="1">1 - ترتيب الكود</option><option value="2">2 - فك النصوص والأرقام</option>
+<select id="m"><option value="7" selected>v1.6: فك تعبيرات المتغيرات + loadstring + bit32 + table.concat</option><option value="6">v1.2: كل المحركات + كل الطبقات + الروابط</option><option value="0">تلقائي: يتعرف على التشفير ويختار</option><option value="1">1 - ترتيب الكود</option><option value="2">2 - فك النصوص والأرقام</option>
 <option value="3">3 - فك طبقات loadstring</option><option value="4">4 - أقصى: كشف base64 و XOR والثوابت</option><option value="5">5 - Sandbox: تشغيل معزول ولقط الطبقات والسلوك</option></select>
-<button id="go">فك التشفير</button><p id="s" role="status"></p></section><section>
+<button id="go">فك التشفير</button><button type="button" id="clear">مسح الكل</button><p id="s" role="status"></p></section><section>
 <textarea id="o" readonly placeholder="الناتج"></textarea><button id="c">نسخ الناتج</button><button id="dl">تنزيل result.lua</button></section></main>
 <script>
 const $=id=>document.getElementById(id);
-async function load(x){if(!x)return;if(x.size>800000){$('s').textContent='الملف أكبر من 800KB';return}$('i').value=await x.text();$('d').textContent=x.name}
+async function load(x){if(!x)return;if(x.size>800000){$('s').textContent='الملف أكبر من 800KB';return}$('i').value=await x.text();$('d').textContent=x.name;count()}\nfunction count(){$('count').textContent=$('i').value.length.toLocaleString()+' / 800000'}\n$('i').addEventListener('input',count);$('clear').onclick=()=>{$('i').value='';$('o').value='';$('s').textContent='';$('d').textContent='ارفع ملف أو اسحبه هنا';count()};
 $('f').onchange=()=>load($('f').files[0]);
 document.ondragover=e=>e.preventDefault();document.ondrop=e=>{e.preventDefault();load(e.dataTransfer.files[0])};
 $('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('o').value]));a.download='result.lua';a.click()};
-$('c').onclick=()=>navigator.clipboard.writeText($('o').value);
+$('c').onclick=async()=>{try{await navigator.clipboard.writeText($('o').value);$('s').textContent='تم نسخ الناتج'}catch(e){$('o').select();document.execCommand('copy');$('s').textContent='تم النسخ'}};
 $('go').onclick=async()=>{$('s').textContent='جاري الفك...';$('go').disabled=true;$('o').value='';
 try{const r=await fetch('/api?json=1',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('i').value,mode:+$('m').value})});
-const d=await r.json();if(!r.ok)throw d.error;$('o').value=d.code;$('s').textContent='التشفير: '+d.detected.join(', ')+' | '+d.note}
+const d=await r.json();if(!r.ok)throw d.error;$('o').value=d.code;$('s').textContent='الكشف: '+d.detected.join(', ')+' | '+d.note}
 catch(e){$('o').value=$('i').value;$('s').textContent='فشل الفك: '+(typeof e=='string'?e:'تأكد من حجم الملف والاتصال')}
 $('go').disabled=false};
 </script></html>'''
@@ -739,10 +931,10 @@ def api():
         except (TypeError, ValueError): m = 4
         result = follow_links(deobfuscate(code, m), m)
         if request.args.get('json') == '1': result.pop('links', None)
-        result['code'] = '-- DEOBF BY WEBISTE V1.3{MARAWAN}\n\n' + result['code']
+        result['code'] = '-- DEOBF BY WEBSITE V1.6{MARAWAN}\n\n' + result['code']
         return jsonify(result)
     except Exception:
-        return jsonify(code='-- DEOBF BY WEBISTE V1.3{MARAWAN}\n-- ما قدرتش أفكه، ده السورس زي ما هو\n\n' + code,
+        return jsonify(code='-- DEOBF BY WEBSITE V1.6{MARAWAN}\n-- ما قدرتش أفكه، ده السورس زي ما هو\n\n' + code,
                        detected=['غير معروف'], note='الفك فشل، رجعتلك السورس الأصلي.')
 
 if __name__ == '__main__':
