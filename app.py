@@ -1,11 +1,9 @@
 """
-MARAWAN DEOBF v3.0 — Single-file SaaS Platform.
-- Auth (register/login/sessions/plans/admin)
-- Lua/Luau deobfuscation pipeline with stage reporting
-- MARAWAN AUTH ANALYZER (real pattern-based analysis)
-- Subprocess sandbox (lupa)
-- SSE live progress + SQLite jobs
-- Modern SPA UI (dark/light, AR/EN, RTL, editor)
+MARAWAN DEOBF v3.1 — Single-file SaaS Platform (FIXED).
+Fixes:
+  - Routes registered at module level → gunicorn works
+  - Duplicate id="view-auth" resolved (login uses view-login)
+  - Startup is idempotent
 """
 import base64, codecs, hashlib, http.client, ipaddress, json, os, re, secrets, sqlite3
 import subprocess, sys, tempfile, threading, time, urllib.parse
@@ -18,7 +16,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 # ============================================================ CONFIG
 SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me-in-prod")
-DB_PATH    = os.environ.get("DB_PATH", "./data/marawan.db")
+DB_PATH    = os.environ.get("DB_PATH", "/tmp/marawan.db")
 ENV        = os.environ.get("ENV", "development")
 PORT       = int(os.environ.get("PORT", 5000))
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD", 4 * 1024 * 1024))
@@ -87,16 +85,22 @@ def db():
     finally: c.close()
 
 def init_db():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    except Exception:
+        pass
     with db() as c: c.executescript(SCHEMA)
 
 def now(): return time.time()
 def today(): return time.strftime("%Y-%m-%d", time.gmtime())
 
 def audit(uid, action, detail="", ip=""):
-    with db() as c: c.execute(
-        "INSERT INTO audit_log(user_id,action,detail,ip,ts) VALUES(?,?,?,?,?)",
-        (uid, action, detail[:500], ip, now()))
+    try:
+        with db() as c: c.execute(
+            "INSERT INTO audit_log(user_id,action,detail,ip,ts) VALUES(?,?,?,?,?)",
+            (uid, action, detail[:500], ip, now()))
+    except Exception:
+        pass
 
 def bump_usage(uid, kind):
     with db() as c:
@@ -716,9 +720,8 @@ def fold_calls(t):
         out.append(t[i]); i += 1
     return out
 
-# ============================================================ DEOBF PIPELINE (STAGED)
+# ============================================================ DEOBF PIPELINE
 def deobfuscate(src, mode=7):
-    """Returns dict with code, note, detected, stages[]. Stages = list of {name, ok, ms}."""
     detected = [n for n, p in SIGNS if re.search(p, src)]
     stages = []
     def stage(name, fn):
@@ -815,10 +818,9 @@ AUTH_PATTERNS = {
 URL_RE = re.compile(r'https?://[^\s"\'<>()]+')
 
 def auth_analyze(src):
-    """Real pattern-based analysis of authentication patterns in Lua/Luau."""
     report = {
         "detected_system": [],
-        "findings": {},          # {category: [ {line, match, context} ]}
+        "findings": {},
         "endpoints": [],
         "functions": [],
         "variables": [],
@@ -830,9 +832,7 @@ def auth_analyze(src):
         report["limitations"].append("Script too short or empty.")
         return report
 
-    # Tokenize once for line-aware scanning
     lines = src.splitlines()
-    # Build line index: for each line number, record matches
     def find_in(pattern, flags=re.I):
         return [(i + 1, m.group(0)) for i, ln in enumerate(lines) for m in re.finditer(pattern, ln, flags)]
 
@@ -841,9 +841,7 @@ def auth_analyze(src):
         hits = []
         for pat in pats:
             hits.extend(find_in(pat))
-        # dedupe by line+match
-        seen = set()
-        uniq = []
+        seen, uniq = set(), []
         for ln, m in hits:
             k = (ln, m.lower())
             if k in seen: continue
@@ -851,7 +849,6 @@ def auth_analyze(src):
         hits_by_cat[cat] = uniq
         report["findings"][cat] = uniq[:50]
 
-    # Detect systems
     if hits_by_cat["key"]:     report["detected_system"].append("key/license validation")
     if hits_by_cat["hwid"]:    report["detected_system"].append("hwid check")
     if hits_by_cat["token"]:   report["detected_system"].append("token/bearer auth")
@@ -859,14 +856,10 @@ def auth_analyze(src):
     if hits_by_cat["verify"]:  report["detected_system"].append("verify/validate calls")
     if hits_by_cat["network"]: report["detected_system"].append("remote validation")
 
-    # Extract endpoints
-    endpoints = []
-    seen_urls = set()
+    endpoints, seen_urls = [], set()
     for ln, url in [(i + 1, m.group(0)) for i, ln in enumerate(lines) for m in URL_RE.finditer(ln)]:
         if url in seen_urls: continue
         seen_urls.add(url)
-        # Look for method in the same line or previous line
-        ctx = ""
         lo = max(0, ln - 2); hi = min(len(lines), ln + 1)
         ctx = "\n".join(lines[lo:hi])[:300]
         method = "GET"
@@ -874,24 +867,14 @@ def auth_analyze(src):
         endpoints.append({"url": url, "method": method, "line": ln, "context": ctx.strip()})
     report["endpoints"] = endpoints[:30]
 
-    # Detect auth function definitions
-    func_re = re.compile(
-        r'(?:local\s+)?function\s+([A-Za-z_]\w*)\s*\([^)]*\)', re.I
-    )
-    auth_kw = re.compile(
-        r'(auth|login|verify|valid|check|key|licen|hwid|token|session|password|passwd)',
-        re.I
-    )
+    func_re = re.compile(r'(?:local\s+)?function\s+([A-Za-z_]\w*)\s*\([^)]*\)', re.I)
+    auth_kw = re.compile(r'(auth|login|verify|valid|check|key|licen|hwid|token|session|password|passwd)', re.I)
     for i, ln in enumerate(lines):
         for m in func_re.finditer(ln):
             name = m.group(1)
             if auth_kw.search(name):
-                report["functions"].append({
-                    "name": name, "line": i + 1,
-                    "role": _classify_role(name)
-                })
+                report["functions"].append({"name": name, "line": i + 1, "role": _classify_role(name)})
 
-    # Detect auth variable assignments
     assign_re = re.compile(r'(?:local\s+)?([A-Za-z_]\w*)\s*=\s*(.+)')
     for i, ln in enumerate(lines):
         m = assign_re.search(ln)
@@ -904,13 +887,11 @@ def auth_analyze(src):
                 "value_preview": value[:80]
             })
 
-    # Build plausible sequence: order all auth hits by line
     all_hits = []
     for cat, hits in hits_by_cat.items():
         for h in hits:
             all_hits.append({"line": h["line"], "cat": cat, "match": h["match"]})
     all_hits.sort(key=lambda x: x["line"])
-    # dedupe near-identical
     seq, seen_seq = [], set()
     for h in all_hits:
         sig = (h["line"], h["cat"])
@@ -919,7 +900,6 @@ def auth_analyze(src):
         seq.append(f"L{h['line']}: {h['match']}  [{h['cat']}]")
     report["sequence"] = seq[:40]
 
-    # Security notes (real, derived from findings)
     notes = []
     if endpoints:
         http = [e for e in endpoints if e["url"].lower().startswith("http://")]
@@ -941,7 +921,6 @@ def auth_analyze(src):
         notes.append("No significant auth patterns identified.")
     report["security_notes"] = notes
 
-    # Limitations
     if not report["functions"]:
         report["limitations"].append("No auth-named function definitions found (may be obfuscated).")
     if any(n in src for n in ("Luraph", "LPH_", "MoonSec", "IronBrew", "Prometheus")):
@@ -1158,7 +1137,6 @@ def sandbox_run(src, timeout=None):
         _SANDBOX_SLOTS.release()
 
 def sandbox_child():
-    """Child process entry: reads lua source from stdin, runs in lupa, writes log."""
     code = sys.stdin.buffer.read().decode("latin-1")
     try:
         from lupa.lua51 import LuaRuntime
@@ -1182,13 +1160,10 @@ def sandbox_child():
         sys.stdout.write(f"-- sandbox error: {e}\n")
 
 # ============================================================ JOBS
-_jobs_lock = threading.RLock()
-MAX_JOBS = 5
-
 def create_job(user_id, kind, ip):
     jid = secrets.token_urlsafe(16)
     with db() as c:
-        c.execute("""INSERT INTO jobs(id,user_id,kind,start,ip) VALUES(?,?,?,?,?)""",
+        c.execute("INSERT INTO jobs(id,user_id,kind,start,ip) VALUES(?,?,?,?,?)",
                   (jid, user_id, kind, now(), ip))
     return jid
 
@@ -1205,33 +1180,36 @@ def update_job(jid, **kw):
 
 def run_deobf_job(jid, code, mode):
     try:
-        update_job(jid, stage="بدء المعالجة", size=len(code))
+        update_job(jid, stage="processing", size=len(code))
         result = deobfuscate(code, mode)
-        update_job(jid, stage="انتهى", code=result["code"], note=result["note"],
+        update_job(jid, stage="done", code=result["code"], note=result["note"],
                    meta=json.dumps({"detected": result["detected"], "stages": result["stages"]}),
                    done=1)
     except Exception as e:
-        update_job(jid, stage="خطأ", code=code, note=f"فشل: {e}", done=1)
+        update_job(jid, stage="error", code=code, note=f"failed: {e}", done=1)
 
-def run_auth_job(jid, code):
-    try:
-        update_job(jid, stage="تحليل Auth", size=len(code))
-        report = auth_analyze(code)
-        update_job(jid, stage="انتهى", code=json.dumps(report, ensure_ascii=False),
-                   note="تم التحليل", meta=json.dumps({"type": "auth_report"}), done=1)
-    except Exception as e:
-        update_job(jid, stage="خطأ", code="{}", note=f"فشل: {e}", done=1)
+def _job_view(j, with_code=False):
+    v = {
+        "id": j["id"], "kind": j["kind"], "done": bool(j["done"]),
+        "size": j["size"], "stage": j["stage"] or "",
+        "seconds": int(now() - j["start"]),
+        "note": j["note"],
+    }
+    if with_code: v["code"] = j["code"]
+    if j.get("meta"):
+        try: v["meta"] = json.loads(j["meta"])
+        except Exception: pass
+    return v
 
 # ============================================================ ROUTES
 def register_routes():
-
     @app.get("/")
     def home():
         return Response(HTML_UI, mimetype="text/html")
 
     @app.get("/health")
     def health():
-        return jsonify(status="ok", version="3.0", db=os.path.exists(DB_PATH))
+        return jsonify(status="ok", version="3.1", db=os.path.exists(DB_PATH))
 
     @app.get("/metrics")
     def metrics():
@@ -1240,9 +1218,8 @@ def register_routes():
             active = c.execute("SELECT COUNT(*) FROM jobs WHERE done=0").fetchone()[0]
             users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         return jsonify(jobs_total=total, jobs_active=active, users=users,
-                       slots_available=_SANDBOX_SLOTS._value, version="3.0")
+                       slots_available=_SANDBOX_SLOTS._value, version="3.1")
 
-    # ---------------- Auth ----------------
     @app.post("/api/register")
     def register():
         if rate_limited(): return jsonify(error="too many requests"), 429
@@ -1259,7 +1236,8 @@ def register_routes():
             uid = c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
         session["uid"] = uid
         audit(uid, "register", ip=request.remote_addr or "")
-        return jsonify(ok=True, user={"id": uid, "email": email, "plan": "free", "role": "user"})
+        return jsonify(ok=True, user={"id": uid, "email": email, "plan": "free",
+                                       "plan_label": "Free", "role": "user"})
 
     @app.post("/api/login")
     def login():
@@ -1275,8 +1253,9 @@ def register_routes():
         with db() as c:
             c.execute("UPDATE users SET last_login=? WHERE id=?", (now(), u["id"]))
         audit(u["id"], "login", ip=request.remote_addr or "")
+        plan_label = PLANS.get(u["plan"] or "free", PLANS["free"])["label"]
         return jsonify(ok=True, user={"id": u["id"], "email": u["email"],
-                                       "plan": u["plan"], "role": u["role"]})
+                                       "plan": u["plan"], "plan_label": plan_label, "role": u["role"]})
 
     @app.post("/api/logout")
     def logout():
@@ -1299,7 +1278,6 @@ def register_routes():
             }
         })
 
-    # ---------------- Deobfuscate / Dump ----------------
     @app.post("/api/deobf")
     @login_required
     def api_deobf():
@@ -1355,11 +1333,10 @@ def register_routes():
         if get_usage(u["id"], "auth") >= plan["jobs_per_day"]:
             return jsonify(error="daily auth limit reached"), 429
         bump_usage(u["id"], "auth")
-        report = auth_analyze(code)  # fast enough to run sync
+        report = auth_analyze(code)
         audit(u["id"], "auth_analyze", f"size={len(code)}", request.remote_addr or "")
         return jsonify(report=report)
 
-    # ---------------- Job API ----------------
     @app.get("/api/jobs/<jid>")
     @login_required
     def api_job(jid):
@@ -1367,7 +1344,7 @@ def register_routes():
         if not job: return jsonify(error="not found"), 404
         if job["user_id"] != g.user["id"] and g.user["role"] != "admin":
             return jsonify(error="forbidden"), 403
-        return jsonify(job=_job_view(job))
+        return jsonify(job=_job_view(job, with_code=bool(job["done"])))
 
     @app.get("/api/jobs/<jid>/stream")
     @login_required
@@ -1407,7 +1384,6 @@ def register_routes():
                 (g.user["id"],)).fetchall()
         return jsonify(jobs=[dict(r) for r in rows])
 
-    # ---------------- Admin ----------------
     @app.get("/api/admin/users")
     @admin_required
     def admin_users():
@@ -1439,18 +1415,14 @@ def register_routes():
                 "SELECT plan, COUNT(*) as n FROM users GROUP BY plan").fetchall()]
         return jsonify(users=users, jobs=jobs, jobs_24h=recent, by_plan=by_plan)
 
-def _job_view(j, with_code=False):
-    v = {
-        "id": j["id"], "kind": j["kind"], "done": bool(j["done"]),
-        "size": j["size"], "stage": j["stage"] or "",
-        "seconds": int(now() - j["start"]),
-        "note": j["note"],
-    }
-    if with_code: v["code"] = j["code"]
-    if j.get("meta"):
-        try: v["meta"] = json.loads(j["meta"])
-        except Exception: pass
-    return v
+    @app.errorhandler(404)
+    def _404(_): return jsonify(error="not found"), 404
+
+    @app.errorhandler(413)
+    def _413(_): return jsonify(error="payload too large"), 413
+
+    @app.errorhandler(500)
+    def _500(_): return jsonify(error="internal error"), 500
 
 # ============================================================ HTML UI
 HTML_UI = r"""<!doctype html>
@@ -1458,7 +1430,7 @@ HTML_UI = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MARAWAN DEOBF v3.0</title>
+<title>MARAWAN DEOBF v3.1</title>
 <style>
 :root[data-theme="dark"]{--bg:#0d0a1a;--surface:#151228;--surface2:#1d1934;--border:#2a2347;--ink:#f4f0ff;--dim:#a89cc8;--hi:#7cf5d0;--accent:#ff5d8f;--warn:#ffb347;--ok:#4ade80;--err:#f87171;--mono:'JetBrains Mono','Fira Code',Consolas,monospace;--sans:'Inter',system-ui,Tahoma,sans-serif}
 :root[data-theme="light"]{--bg:#f6f4ff;--surface:#ffffff;--surface2:#f0ecff;--border:#d6cff5;--ink:#1a1535;--dim:#5a5278;--hi:#0e7a5c;--accent:#d92668;--warn:#b86c00;--ok:#15803d;--err:#b91c1c}
@@ -1475,18 +1447,15 @@ button:disabled{opacity:.5;cursor:not-allowed}
 input[type=text],input[type=email],input[type=password],textarea,select{background:var(--surface2);border:1px solid var(--border);border-radius:.5rem;padding:.6rem .9rem;width:100%}
 textarea{font-family:var(--mono);font-size:.8rem;line-height:1.5;resize:vertical;min-height:200px}
 input:focus,textarea:focus{outline:2px solid var(--hi);border-color:var(--hi)}
-
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:.75rem 1.25rem;background:var(--surface);border-bottom:1px solid var(--border);gap:1rem;flex-wrap:wrap}
 .brand{font-weight:900;font-size:1.1rem;letter-spacing:.05em;color:var(--hi);display:flex;align-items:center;gap:.5rem}
 .brand::before{content:"◆";color:var(--accent)}
 .topbar-controls{display:flex;gap:.5rem;align-items:center}
 .user-chip{background:var(--surface2);border:1px solid var(--border);border-radius:999px;padding:.35rem .9rem;font-size:.8rem;display:flex;gap:.5rem;align-items:center}
-
 .tabs{display:flex;gap:.25rem;padding:0 1rem;background:var(--surface);border-bottom:1px solid var(--border);overflow-x:auto}
 .tab{padding:.75rem 1.1rem;border:none;background:transparent;border-bottom:2px solid transparent;border-radius:0;color:var(--dim);white-space:nowrap}
 .tab.active{color:var(--hi);border-bottom-color:var(--hi)}
 .tab:hover{background:var(--surface2);color:var(--ink)}
-
 main{flex:1;overflow:auto;padding:1.25rem;max-width:1600px;margin:0 auto;width:100%}
 .view{display:none}
 .view.active{display:block}
@@ -1494,34 +1463,28 @@ main{flex:1;overflow:auto;padding:1.25rem;max-width:1600px;margin:0 auto;width:1
 .panel h2{font-size:1rem;margin-bottom:.75rem;color:var(--hi);text-transform:uppercase;letter-spacing:.05em}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}}
-
 .action-row{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.75rem}
 .mode-row{display:flex;gap:.75rem;align-items:center;margin:.5rem 0}
 .mode-row label{font-size:.85rem;color:var(--dim);white-space:nowrap}
 .mode-row select{flex:1}
-
 .stages{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.5rem}
 .stage-chip{padding:.2rem .55rem;font-size:.7rem;border-radius:999px;background:var(--surface2);border:1px solid var(--border)}
 .stage-chip.ok{border-color:var(--ok);color:var(--ok)}
 .stage-chip.fail{border-color:var(--err);color:var(--err)}
-
 .notice{padding:.6rem .9rem;border-radius:.5rem;margin:.5rem 0;font-size:.85rem;border:1px solid var(--border)}
 .notice.err{border-color:var(--err);color:var(--err);background:rgba(248,113,113,.08)}
 .notice.ok{border-color:var(--ok);color:var(--ok);background:rgba(74,222,128,.08)}
 .notice.info{border-color:var(--hi);color:var(--hi);background:rgba(124,245,208,.06)}
-
 .auth-panel{max-width:420px;margin:4rem auto;padding:2rem}
 .auth-panel h1{text-align:center;font-size:1.5rem;color:var(--hi);margin-bottom:1rem}
 .auth-panel .field{margin-bottom:.75rem}
 .auth-panel .field label{display:block;font-size:.8rem;color:var(--dim);margin-bottom:.25rem}
 .auth-switch{text-align:center;font-size:.85rem;margin-top:1rem;color:var(--dim)}
-
 .job-list{display:flex;flex-direction:column;gap:.5rem}
 .job{display:flex;justify-content:space-between;align-items:center;padding:.6rem .9rem;background:var(--surface2);border-radius:.5rem;font-size:.85rem;gap:.75rem;flex-wrap:wrap}
 .job .badge{padding:.15rem .55rem;font-size:.7rem;border-radius:999px;background:var(--border)}
 .job .badge.done{background:var(--ok);color:#000}
 .job .badge.active{background:var(--warn);color:#000}
-
 .report-section{margin-bottom:1rem}
 .report-section h3{font-size:.9rem;color:var(--hi);margin-bottom:.5rem}
 .report-section ul{list-style:none;padding:0}
@@ -1529,11 +1492,6 @@ main{flex:1;overflow:auto;padding:1.25rem;max-width:1600px;margin:0 auto;width:1
 .kv{display:grid;grid-template-columns:auto 1fr;gap:.35rem .75rem;font-size:.85rem}
 .kv .k{color:var(--dim)}
 code{font-family:var(--mono);font-size:.8rem;background:var(--surface2);padding:.1rem .35rem;border-radius:.25rem}
-
-.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:100;padding:1rem}
-.modal{background:var(--surface);border:1px solid var(--border);border-radius:1rem;padding:1.5rem;max-width:600px;width:100%;max-height:90vh;overflow:auto}
-.modal h2{color:var(--hi);margin-bottom:1rem;font-size:1.1rem}
-
 .small{font-size:.75rem;color:var(--dim)}
 .spinner{display:inline-block;width:1rem;height:1rem;border:2px solid var(--border);border-top-color:var(--hi);border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle;margin-right:.35rem}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -1543,7 +1501,7 @@ code{font-family:var(--mono);font-size:.8rem;background:var(--surface2);padding:
 
 <div id="app">
   <div class="topbar">
-    <div class="brand">MARAWAN DEOBF <span class="small">v3.0</span></div>
+    <div class="brand">MARAWAN DEOBF <span class="small">v3.1</span></div>
     <div class="topbar-controls">
       <button id="theme-btn" title="Theme">◐</button>
       <button id="lang-btn" title="Language">EN</button>
@@ -1563,7 +1521,7 @@ code{font-family:var(--mono);font-size:.8rem;background:var(--surface2);padding:
   </nav>
 
   <main>
-    <section id="view-auth" class="view">
+    <section id="view-login" class="view active">
       <div class="panel auth-panel">
         <h1>MARAWAN DEOBF</h1>
         <p class="small" style="text-align:center;margin-bottom:1.25rem">Professional Lua/Luau Deobfuscation Platform</p>
@@ -1670,17 +1628,15 @@ code{font-family:var(--mono);font-size:.8rem;background:var(--surface2);padding:
 const $ = id => document.getElementById(id);
 const API = '/api';
 
-// ---- Theme + lang ----
 const themeKey = 'marawan_theme';
 const langKey = 'marawan_lang';
 document.documentElement.dataset.theme = localStorage.getItem(themeKey) || 'dark';
-function toggleTheme(){
+$('theme-btn').onclick = () => {
   const cur = document.documentElement.dataset.theme;
   const nxt = cur === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = nxt;
   localStorage.setItem(themeKey, nxt);
-}
-$('theme-btn').onclick = toggleTheme;
+};
 
 let LANG = localStorage.getItem(langKey) || 'en';
 function applyLang(){
@@ -1691,7 +1647,6 @@ function applyLang(){
 $('lang-btn').onclick = () => { LANG = LANG === 'ar' ? 'en' : 'ar'; localStorage.setItem(langKey, LANG); applyLang(); };
 applyLang();
 
-// ---- API helper ----
 async function api(path, opts={}){
   const r = await fetch(path, {
     method: opts.method || 'GET',
@@ -1704,33 +1659,29 @@ async function api(path, opts={}){
   return data;
 }
 
-// ---- State ----
 let USER = null;
-let currentJobId = null;
 let currentEventSource = null;
 
-// ---- Bootstrap ----
 async function bootstrap(){
   try {
     const me = await api(API + '/me');
     USER = me.user;
   } catch(e){ USER = null; }
-  if (USER) { showApp(); } else { showAuth(); }
+  if (USER) showApp(); else showAuth();
 }
 
 function showAuth(){
   $('tabs').hidden = true;
   $('user-chip').hidden = true;
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  document.querySelector('.view').classList.add('active'); // first = auth login
-  $('view-auth').classList.add('active');
+  $('view-login').classList.add('active');
 }
 
 function showApp(){
   $('tabs').hidden = false;
   $('user-chip').hidden = false;
   $('chip-email').textContent = USER.email;
-  $('chip-plan').textContent = '· ' + USER.plan_label;
+  $('chip-plan').textContent = '· ' + (USER.plan_label || USER.plan);
   $('tab-admin').hidden = USER.role !== 'admin';
   switchTab('deobf');
 }
@@ -1746,18 +1697,17 @@ function switchTab(name){
 
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.dataset.tab));
 
-// ---- Auth ----
 $('to-register').onclick = e => { e.preventDefault(); $('login-form').hidden = true; $('register-form').hidden = false; };
 $('to-login').onclick = e => { e.preventDefault(); $('register-form').hidden = true; $('login-form').hidden = false; };
 
 $('login-btn').onclick = async () => {
   $('auth-msg').innerHTML = '';
   try {
-    const r = await api(API + '/login', {method: 'POST', body: {
+    const r = await api(API + '/login', {method:'POST', body:{
       email: $('l-email').value, password: $('l-password').value
     }});
     USER = r.user;
-    USER.plan_label = {free:'Free',pro:'Pro',business:'Business'}[USER.plan] || USER.plan;
+    if (!USER.plan_label) USER.plan_label = {free:'Free',pro:'Pro',business:'Business'}[USER.plan] || USER.plan;
     showApp();
   } catch(e){ $('auth-msg').innerHTML = `<div class="notice err">${e.message}</div>`; }
 };
@@ -1765,26 +1715,28 @@ $('login-btn').onclick = async () => {
 $('register-btn').onclick = async () => {
   $('auth-msg').innerHTML = '';
   try {
-    const r = await api(API + '/register', {method: 'POST', body: {
+    const r = await api(API + '/register', {method:'POST', body:{
       email: $('r-email').value, password: $('r-password').value
     }});
     USER = r.user;
-    USER.plan_label = 'Free';
+    if (!USER.plan_label) USER.plan_label = 'Free';
     showApp();
   } catch(e){ $('auth-msg').innerHTML = `<div class="notice err">${e.message}</div>`; }
 };
 
 $('logout-btn').onclick = async () => {
-  await api(API + '/logout', {method: 'POST'});
+  await api(API + '/logout', {method:'POST'});
   USER = null; showAuth();
 };
 
-// ---- Deobfuscate ----
 $('deobf-input').addEventListener('input', () => {
   $('deobf-input-info').textContent = $('deobf-input').value.length.toLocaleString() + ' chars';
 });
-$('deobf-clear').onclick = () => { $('deobf-input').value = ''; $('deobf-output').value = ''; $('deobf-note').textContent = ''; $('deobf-stages').innerHTML = ''; $('deobf-progress').innerHTML = ''; };
-
+$('deobf-clear').onclick = () => {
+  $('deobf-input').value = ''; $('deobf-output').value = '';
+  $('deobf-note').textContent = ''; $('deobf-stages').innerHTML = '';
+  $('deobf-progress').innerHTML = ''; $('deobf-input-info').textContent = '';
+};
 $('deobf-copy').onclick = async () => {
   try { await navigator.clipboard.writeText($('deobf-output').value); }
   catch(e){ $('deobf-output').select(); document.execCommand('copy'); }
@@ -1795,7 +1747,6 @@ $('deobf-download').onclick = () => {
   a.href = URL.createObjectURL(blob); a.download = 'result.lua'; a.click();
   URL.revokeObjectURL(a.href);
 };
-
 $('deobf-run').onclick = () => runDeobf(false);
 $('deobf-dump').onclick = () => runDeobf(true);
 
@@ -1803,20 +1754,19 @@ async function runDeobf(isDump){
   if (currentEventSource) { currentEventSource.close(); currentEventSource = null; }
   $('deobf-output').value = ''; $('deobf-note').textContent = ''; $('deobf-stages').innerHTML = '';
   const code = $('deobf-input').value;
-  if (!code.trim()) return $('deobf-progress').innerHTML = '<div class="notice err">Paste code first</div>';
+  if (!code.trim()) { $('deobf-progress').innerHTML = '<div class="notice err">Paste code first</div>'; return; }
   $('deobf-progress').innerHTML = '<div class="notice info"><span class="spinner"></span> Processing...</div>';
   const mode = +$('deobf-mode').value;
   try {
     const endpoint = isDump ? '/dump' : '/deobf';
-    const r = await api(API + endpoint, {method:'POST', body: {code, mode}});
-    watchJob(r.id, true);
+    const r = await api(API + endpoint, {method:'POST', body:{code, mode}});
+    watchJob(r.id);
   } catch(e){
     $('deobf-progress').innerHTML = `<div class="notice err">${e.message}</div>`;
   }
 }
 
-function watchJob(jid, isDeobf){
-  currentJobId = jid;
+function watchJob(jid){
   const es = new EventSource(API + '/jobs/' + jid + '/stream');
   currentEventSource = es;
   es.onmessage = ev => {
@@ -1826,29 +1776,23 @@ function watchJob(jid, isDeobf){
     if (d.done) {
       es.close(); currentEventSource = null;
       $('deobf-progress').innerHTML = '';
-      if (isDeobf) {
-        $('deobf-output').value = d.code || '';
-        $('deobf-note').textContent = d.note || 'done';
-        if (d.meta && d.meta.stages) {
-          $('deobf-stages').innerHTML = d.meta.stages.map(s =>
-            `<span class="stage-chip ${s.ok ? 'ok' : 'fail'}">${s.ok ? '✓' : '✗'} ${s.name} (${s.ms}ms)</span>`
-          ).join('');
-        }
-      } else {
-        $('deobf-output').value = d.code || '';
-        $('deobf-note').textContent = d.note || '';
+      $('deobf-output').value = d.code || '';
+      $('deobf-note').textContent = d.note || 'done';
+      if (d.meta && d.meta.stages) {
+        $('deobf-stages').innerHTML = d.meta.stages.map(s =>
+          `<span class="stage-chip ${s.ok ? 'ok' : 'fail'}">${s.ok ? '✓' : '✗'} ${s.name} (${s.ms}ms)</span>`
+        ).join('');
       }
     }
   };
   es.onerror = () => { es.close(); currentEventSource = null; };
 }
 
-// ---- Auth Analyzer ----
 $('auth-clear').onclick = () => { $('auth-input').value = ''; $('auth-report').innerHTML = ''; };
 
 $('auth-run').onclick = async () => {
   const code = $('auth-input').value;
-  if (!code.trim()) return $('auth-report').innerHTML = '<div class="notice err">Paste script first</div>';
+  if (!code.trim()) { $('auth-report').innerHTML = '<div class="notice err">Paste script first</div>'; return; }
   $('auth-report').innerHTML = '<div class="notice info"><span class="spinner"></span> Analyzing...</div>';
   try {
     const r = await api(API + '/auth-analyze', {method:'POST', body:{code}});
@@ -1859,8 +1803,7 @@ $('auth-run').onclick = async () => {
 };
 
 $('auth-copy').onclick = async () => {
-  try { await navigator.clipboard.writeText(JSON.stringify(window._lastAuthReport || {}, null, 2)); }
-  catch(e){}
+  try { await navigator.clipboard.writeText(JSON.stringify(window._lastAuthReport || {}, null, 2)); } catch(e){}
 };
 $('auth-download').onclick = () => {
   const blob = new Blob([JSON.stringify(window._lastAuthReport || {}, null, 2)], {type:'application/json'});
@@ -1868,6 +1811,10 @@ $('auth-download').onclick = () => {
   a.href = URL.createObjectURL(blob); a.download = 'auth-report.json'; a.click();
   URL.revokeObjectURL(a.href);
 };
+
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 function renderAuthReport(rep){
   window._lastAuthReport = rep;
@@ -1922,11 +1869,6 @@ function renderAuthReport(rep){
   $('auth-report').innerHTML = h.join('');
 }
 
-function escapeHtml(s){
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-
-// ---- Dashboard ----
 async function loadDashboard(){
   try {
     const me = await api(API + '/me');
@@ -1943,18 +1885,17 @@ async function loadDashboard(){
     } else {
       $('dash-jobs').innerHTML = r.jobs.map(j => `
         <div class="job">
-          <span><code>${j.kind}</code> · ${new Date(j.start * 1000).toLocaleString()}</span>
-          <span class="badge ${j.done ? 'done' : 'active'}">${j.done ? 'done' : j.stage || 'running'}</span>
+          <span><code>${escapeHtml(j.kind)}</code> · ${new Date(j.start * 1000).toLocaleString()}</span>
+          <span class="badge ${j.done ? 'done' : 'active'}">${j.done ? 'done' : escapeHtml(j.stage || 'running')}</span>
           <span class="small">${Math.round(j.size/1024)}KB</span>
         </div>
       `).join('');
     }
   } catch(e){
-    $('dash-stats').innerHTML = `<div class="notice err">${e.message}</div>`;
+    $('dash-stats').innerHTML = `<div class="notice err">${escapeHtml(e.message)}</div>`;
   }
 }
 
-// ---- Admin ----
 async function loadAdmin(){
   try {
     const s = await api(API + '/admin/stats');
@@ -1962,7 +1903,7 @@ async function loadAdmin(){
       <div class="k">Users</div><div>${s.users}</div>
       <div class="k">Total jobs</div><div>${s.jobs}</div>
       <div class="k">Jobs (24h)</div><div>${s.jobs_24h}</div>
-      <div class="k">By plan</div><div>${s.by_plan.map(p => `${p.plan}: ${p.n}`).join(' · ')}</div>
+      <div class="k">By plan</div><div>${s.by_plan.map(p => `${escapeHtml(p.plan)}: ${p.n}`).join(' · ')}</div>
     `;
     const u = await api(API + '/admin/users');
     $('admin-users').innerHTML = u.users.map(x => `
@@ -1973,27 +1914,38 @@ async function loadAdmin(){
       </div>
     `).join('');
   } catch(e){
-    $('admin-stats').innerHTML = `<div class="notice err">${e.message}</div>`;
+    $('admin-stats').innerHTML = `<div class="notice err">${escapeHtml(e.message)}</div>`;
   }
 }
 
-// ---- Start ----
 bootstrap();
 </script>
 </body>
 </html>
 """
 
-# ============================================================ MAIN
-def create_app():
+# ============================================================ STARTUP
+_setup_done = False
+
+def _ensure_setup():
+    global _setup_done
+    if _setup_done: return
     init_db()
     bootstrap_admin()
     register_routes()
+    _setup_done = True
+
+# ---- Module-level setup (required for gunicorn) ----
+if "--sandbox" not in sys.argv:
+    _ensure_setup()
+
+def create_app():
+    """Kept for compatibility; already initialized at import."""
+    _ensure_setup()
     return app
 
 if __name__ == "__main__":
     if "--sandbox" in sys.argv:
         sandbox_child()
     else:
-        create_app()
         app.run(host="0.0.0.0", port=PORT, debug=(ENV == "development"))
