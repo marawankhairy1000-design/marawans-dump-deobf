@@ -1,15 +1,9 @@
-"""MARAWAN DEOBF v2.0 - Production-grade Lua/Luau deobfuscator.
-CHANGELOG v2.0:
-  + SQLite persistence (jobs + cache survive restarts)
-  + Server-Sent Events for live progress (no more polling)
-  + Monaco editor with syntax highlighting + diff view
-  + LuaJIT bytecode header parsing + string extraction
-  + 15+ obfuscator signatures (Luraph/IronBrew/Moonveil/Prometheus/etc.)
-  + 45+ sandbox stubs (game/workspace/Enum/Random/CFrame/UDim2/...)
-  + Extra folding passes (string.gsub, table.remove, math.min/max, tonumber)
-  + Health + metrics endpoints for monitoring
-  + Global + per-IP rate limits + job quotas
-  + Hardened sandbox: BLOCKED globals + read-only stubs
+"""MARAWAN DEOBF v2.1 - Production Lua/Luau deobfuscator.
+CHANGELOG v2.1:
+  + Fixed iOS Safari white textarea bug (-webkit-text-fill-color + appearance)
+  + Large code handling (bigCode variable, skip DOM rendering for >300KB)
+  + Paste handler for large clipboard content
+  + SQLite persistence + SSE + Aggressive dump + LuaJIT bytecode
 """
 import base64, codecs, hashlib, http.client, ipaddress, json, os, re, secrets, sqlite3, subprocess, sys, tempfile, threading, time, urllib.parse
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -28,14 +22,13 @@ DUMP_LIMIT = 20 * 60
 JOB_TTL = 3600
 MAX_JOBS = 5
 
-# ============================================================
-# SQLite persistence
-# ============================================================
+
 def _db():
     con = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     return con
+
 
 def init_db():
     with _db() as con:
@@ -50,6 +43,7 @@ def init_db():
             );
         """)
 
+
 def db_job_save(job):
     with _db() as con:
         con.execute(
@@ -57,6 +51,7 @@ def db_job_save(job):
             (job["id"], job["start"], int(job["done"]), int(job.get("stop", False)),
              job.get("size", 0), job.get("stage", ""), job.get("code"), job.get("note"),
              job.get("ip", "")))
+
 
 def db_job_load(jid):
     with _db() as con:
@@ -68,11 +63,12 @@ def db_job_load(jid):
     return {"id": r[0], "start": r[1], "done": bool(r[2]), "stop": bool(r[3]),
             "size": r[4], "stage": r[5] or "", "code": r[6], "note": r[7], "ip": r[8]}
 
+
 def db_job_delete_old():
     with _db() as con:
-        con.execute("DELETE FROM jobs WHERE done=1 AND start < ?",
-                    (time.time() - JOB_TTL,))
+        con.execute("DELETE FROM jobs WHERE done=1 AND start < ?", (time.time() - JOB_TTL,))
         con.execute("DELETE FROM cache WHERE ts < ?", (time.time() - 600,))
+
 
 def db_cache_get(key):
     with _db() as con:
@@ -84,16 +80,15 @@ def db_cache_get(key):
     except Exception:
         return None
 
+
 def db_cache_set(key, value):
     with _db() as con:
         con.execute("INSERT OR REPLACE INTO cache(key,data,ts) VALUES(?,?,?)",
                     (key, json.dumps(value, ensure_ascii=False), time.time()))
 
+
 init_db()
 
-# ============================================================
-# Tokenizer
-# ============================================================
 TOKEN = re.compile(r'''
  (?P<com>--\[(?P<ce>=*)\[.*?\](?P=ce)\]|--[^\n]*)
 |(?P<long>\[(?P<le>=*)\[.*?\](?P=le)\])
@@ -107,6 +102,7 @@ ESC = {'n':'\n','t':'\t','r':'\r','a':'\a','b':'\b','f':'\f','v':'\v','\\':'\\',
 KEYWORDS = set('and break do else elseif end false for function goto if in local nil not or repeat return then true until while continue'.split())
 ARITH = {'+','-','*','/','%','^','//'}
 
+
 def unescape(body):
     def rep(m):
         e = m.group(1)
@@ -116,6 +112,7 @@ def unescape(body):
         if e[0] == 'z': return ''
         return ESC.get(e, '\\' + e)
     return re.sub(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|\d{1,3}|z\s*|.)', rep, body, flags=re.S)
+
 
 def lex(src):
     out = []
@@ -129,20 +126,20 @@ def lex(src):
         else: out.append((k, v))
     return out
 
+
 def quote(s):
     try: text = s.encode('latin-1').decode('utf-8')
     except UnicodeError: text = s
     r = {'\\':'\\\\','"':'\\"','\n':'\\n','\r':'\\r','\t':'\\t'}
     return '"' + ''.join(r.get(c) or (c if c.isprintable() else '\\%03d' % (ord(c) & 255)) for c in text) + '"'
 
+
 def number(v):
     v = v.replace('_', '')
     if v[:2].lower() in ('0x', '0b'): return int(v, 0)
     return float(v) if any(c in v for c in '.eE') else int(v)
 
-# ============================================================
-# Folding passes
-# ============================================================
+
 def fold_numbers(t):
     before = {None,'(',',','[','{','=',';','return','and','or','then','do','else','==','~=','<','>','<=','>=','..','if','while','elseif','until','in'}
     after = {None,')',',',']','}',';','and','or','then','do','end','else','elseif','until','==','~=','<','>','<=','>=','..'}
@@ -194,6 +191,7 @@ def fold_numbers(t):
         out.append(t[i]); i += 1
     return out
 
+
 def fold_string_ops(t):
     out, i = [], 0
     while i < len(t):
@@ -224,6 +222,7 @@ def fold_string_ops(t):
         out.append(t[i]); i += 1
     return out
 
+
 def fold_bit32(t):
     funcs = {'band': lambda a, b: a & b, 'bor': lambda a, b: a | b, 'bxor': lambda a, b: a ^ b}
     out, i = [], 0
@@ -251,6 +250,7 @@ def fold_bit32(t):
         out.append(t[i]); i += 1
     return out
 
+
 def fold_char(t):
     out, i = [], 0
     while i < len(t):
@@ -268,6 +268,7 @@ def fold_char(t):
         out.append(t[i]); i += 1
     return out
 
+
 def fold_concat(t):
     out, i = [], 0
     while i < len(t):
@@ -281,6 +282,7 @@ def fold_concat(t):
             out.append(('str', ''.join(parts))); continue
         out.append(t[i]); i += 1
     return out
+
 
 def fold_strings(t):
     funcs = {'reverse': lambda x: x[::-1],
@@ -298,6 +300,7 @@ def fold_strings(t):
             out.append(('str', funcs[w[2][1]](w[4][1]))); i += 6; continue
         out.append(t[i]); i += 1
     return out
+
 
 def fold_table_concat(t):
     out, i = [], 0
@@ -322,6 +325,7 @@ def fold_table_concat(t):
         out.append(t[i]); i += 1
     return out
 
+
 def inline_tables(t):
     for i in range(len(t) - 4):
         if not (t[i][1] == 'local' and t[i+1][0] == 'name' and t[i+2][1] == '=' and t[i+3][1] == '{'): continue
@@ -345,8 +349,10 @@ def inline_tables(t):
             return out
     return t
 
+
 JUNK = re.compile(r'_0x[0-9a-fA-F]+|[Il1_]{3,}|[Oo0_]{3,}|(?=\w*\d)(?=\w*[a-z])(?=\w*[A-Z])\w{10,}')
 BUILTINS = {'print','warn','error','pairs','ipairs','type','tostring','tonumber','string','table','math','game','loadstring','pcall'}
+
 
 def declared_names(t):
     found = set()
@@ -362,6 +368,7 @@ def declared_names(t):
             if j + 1 < len(t) and t[j+1][1] == ',': j += 2
             else: break
     return found
+
 
 def simplify(t):
     declared, out, i = declared_names(t), [], 0
@@ -401,6 +408,7 @@ def simplify(t):
         result.append((k, v))
     return result
 
+
 def _const_str_expr(tokens):
     if not tokens: return None
     t = tokens
@@ -409,6 +417,7 @@ def _const_str_expr(tokens):
         t = fold_concat(fold_table_concat(fold_string_ops(fold_strings(fold_char(fold_bit32(fold_numbers(t)))))))
         if t == before: break
     return t[0][1] if len(t) == 1 and t[0][0] == 'str' else None
+
 
 def expand_loads(t):
     counts = {}
@@ -456,6 +465,7 @@ def expand_loads(t):
         out.append(t[i]); i += 1
     return out, opened
 
+
 def peel(t):
     head, tail = ['(', 'function', '(', '...', ')'], ['end', ')', '(', ')']
     while True:
@@ -471,12 +481,14 @@ def peel(t):
             if depth == 0: return t
         t = t[a+5:b-4]
 
+
 def unwrap(t):
     v = [x for x in t if x[1] != ';' or x[0] == 'str']
     if v and v[0][1] == 'return': v = v[1:]
     if (len(v) >= 6 and v[0][1] in ('loadstring','load') and v[1][1] == '(' and v[2][0] == 'str'
             and [x[1] for x in v[3:]] == [')','(',')']):
         return lex(v[2][1])
+
 
 def pretty(t):
     lines, cur, depth, parens, header, prev = [], '', 0, 0, None, None
@@ -509,9 +521,7 @@ def pretty(t):
     flush()
     return '\n'.join(lines)
 
-# ============================================================
-# Detection signatures (15+)
-# ============================================================
+
 SIGNS = [
     ('Lua bytecode', r'\\27Lua|\\x1bLua|\x1bLua|\x1bLJ'),
     ('Luraph', r'(?i)luraph|LPH[!_$%&|~+]|LPH_OBFUSCATED|LPH_JIT'),
@@ -531,14 +541,17 @@ SIGNS = [
     ('VM interpreter', r'while\s+true\s+do.*?pcall|getfenv\(\)\.'),
 ]
 
+
 def readable(s):
     return len(s) >= 6 and sum(c.isprintable() or c in '\r\n\t' for c in s) / len(s) > .95
+
 
 def _looks_like_lua(text):
     if not text or len(text) < 8: return False
     hits = len(re.findall(r'\b(function|local|return|if|then|end|for|while|game|GetService|loadstring|print)\b', text))
     symbols = sum(text.count(x) for x in ('=', '(', ')', '.', ';'))
     return hits >= 1 and symbols >= 2 and sum(c.isprintable() or c in '\r\n\t' for c in text) / len(text) > .92
+
 
 def hidden_strings(strings):
     found = []
@@ -559,6 +572,7 @@ def hidden_strings(strings):
             for label, d in (('ROT13', codecs.encode(s, 'rot13')), ('XOR 0xAA', ''.join(chr(ord(c) ^ 0xAA) for c in s))):
                 if d != s and re.search(r'https?://|\bfunction\b|\blocal \w|GetService', d): found.append(f'{label}: ' + quote(d[:2000]))
     return list(dict.fromkeys(found))[:200]
+
 
 def decode_encoded_literals(tokens):
     out = []
@@ -584,6 +598,7 @@ def decode_encoded_literals(tokens):
         decoded = next((x for x in candidates if x != value and _looks_like_lua(x)), None)
         out.append(('str', decoded) if decoded is not None else (kind, value))
     return out
+
 
 def propagate(t):
     if any(t[i][1] == 'if' and i and t[i-1][1] in ('=','(',',','return','{','..','and','or') for i in range(len(t))): return t
@@ -629,6 +644,7 @@ def propagate(t):
         else: out.append(consts[i])
     return out
 
+
 def fold_calls(t):
     own = declared_names(t) | {t[i][1] for i in range(len(t) - 1) if t[i+1][1] == '='}
     out, i = [], 0
@@ -661,6 +677,7 @@ def fold_calls(t):
             if v(end) == ')' and pos and pos <= len(t[i+4][1]): out.append(('num', str(ord(t[i+4][1][pos-1])))); i = end + 1; continue
         out.append(t[i]); i += 1
     return out
+
 
 def deobfuscate(src, mode):
     detected = [n for n, p in SIGNS if re.search(p, src)]
@@ -710,9 +727,7 @@ def deobfuscate(src, mode):
         if not clean: extra += ['', '-- ===== Sandbox log =====', log]
     return {'links': links, 'code': code + '\n' + '\n'.join(extra), 'detected': detected or ['غير معروف'], 'note': note}
 
-# ============================================================
-# Lua sandbox (runs via lupa)
-# ============================================================
+
 LUA = r"""
 local src = ...
 local stdout, size, n = io.stdout, 0, 0
@@ -890,6 +905,7 @@ if not ok then log("-- stopped: " .. tostr(err)) end
 return ""
 """
 
+
 def sandbox_child():
     code = sys.stdin.buffer.read().decode('latin-1')
     try:
@@ -908,8 +924,10 @@ def sandbox_child():
     lua = LuaRuntime(encoding='latin-1', register_eval=False, register_builtins=False, unpack_returned_tuples=True)
     sys.stdout.buffer.write(str(lua.execute(LUA, code)).encode('latin-1', 'replace'))
 
+
 def lua_quote(s):
     return '"' + ''.join(c if 32 <= ord(c) < 127 and c not in '"\\' else '\\%03d' % ord(c) for c in s) + '"'
+
 
 def skip_group(t, i):
     depth = 0
@@ -922,6 +940,7 @@ def skip_group(t, i):
             if depth <= 0: return i + 1
         i += 1
     return i
+
 
 def skip_type(t, i):
     def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
@@ -940,6 +959,7 @@ def skip_type(t, i):
         if v(i) not in ('|','&'): break
         i += 1
     return i
+
 
 def strip_types(t):
     def v(k): return t[k][1] if 0 <= k < len(t) and t[k][0] != 'str' else None
@@ -969,6 +989,7 @@ def strip_types(t):
         out.append(t[i]); i += 1
     return out
 
+
 def interpolate(t):
     out = []
     for k, val in t:
@@ -992,6 +1013,7 @@ def interpolate(t):
             out += part
         out.append(('sym',')'))
     return out
+
 
 def rewrite_continue(t):
     stack, inserts, pending, n = [], {}, False, 0
@@ -1019,7 +1041,9 @@ def rewrite_continue(t):
     for i, x in enumerate(out): final += inserts.get(i, []) + [x]
     return final, n > 0
 
+
 BINOPS = {'+','-','*','/','//','%','^','..','==','~=','<','>','<=','>=','and','or'}
+
 
 def skip_expr(t, i):
     def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
@@ -1046,6 +1070,7 @@ def skip_expr(t, i):
         i += 1
     return i
 
+
 def if_expressions(t):
     before = BINOPS | {'=','(',',','return','{','[','not'}
     sym, word = lambda x: ('sym', x), lambda x: ('name', x)
@@ -1063,6 +1088,7 @@ def if_expressions(t):
             out += [word('else'), word('return')] + t[m+1:end] + [word('end'), word('end'), sym(')'), sym('('), sym(')')]
             t = t[:i] + out + t[end:]; break
     return t
+
 
 def luau_to_lua(src):
     ops = {'+=','-=','*=','/=','%=','^=','..='}
@@ -1094,13 +1120,12 @@ def luau_to_lua(src):
     code = ' '.join(lua_quote(v) if k == 'str' else v for k, v in t)
     return '--luajit\n' + code if jumps else code
 
-# ============================================================
-# Sandbox wrappers
-# ============================================================
+
 def run_sandbox(src):
     if not SLOTS.acquire(timeout=10): return '-- السيرفر مشغول، جرب بعد شوي'
     try: return _run_sandbox(src)
     finally: SLOTS.release()
+
 
 def _run_sandbox(src):
     timeout = int(os.environ.get('SANDBOX_TIMEOUT', '20'))
@@ -1113,6 +1138,7 @@ def _run_sandbox(src):
         stderr = r.stderr.decode('utf-8', 'replace').strip().splitlines()
         return '-- المحرك فشل: ' + (stderr[-1][:300] if stderr else 'بدون رسالة')
     return r.stdout.decode('utf-8', 'replace')
+
 
 def sandbox_run_verbose(code, timeout=180, dump_mode=True, job=None):
     if not SLOTS.acquire(timeout=30):
@@ -1137,9 +1163,7 @@ def sandbox_run_verbose(code, timeout=180, dump_mode=True, job=None):
         return result
     finally: SLOTS.release()
 
-# ============================================================
-# Link fetching
-# ============================================================
+
 def public_only(base):
     class Conn(base):
         def connect(self):
@@ -1148,17 +1172,21 @@ def public_only(base):
             if not ip.is_global: self.close(); raise ValueError('private address')
     return Conn
 
+
 def raw_link(url):
     url = re.sub(r'^https?://github\.com/([^/]+/[^/]+)/blob/', r'https://raw.githubusercontent.com/\1/', url)
     return re.sub(r'^https?://pastebin\.com/(?!raw/)(\w{8})$', r'https://pastebin.com/raw/\1', url)
 
+
 INNER = re.compile(r"""(?:HttpGet(?:Async)?|performHttpRequest|loadstring|load|(?:RequestAsync|request|http_request)\s*\(\s*\{[^}]*?Url\s*=)\s*\(?[^"'(){}]*["'](https?://[^"'\s]+)["']""")
 LINK = re.compile(r"""^\s*(?:loadstring\s*\(\s*game\s*:\s*HttpGet(?:Async)?\s*\(\s*)?["']?(https?://[^\s"')]+)["']?(?:\s*(?:,\s*true)?\s*\)\s*\)\s*\(\s*\))?\s*;?\s*$""")
+
 
 def why(e):
     if isinstance(e, TimeoutError): return 'السيرفر ما ردش في الوقت'
     if isinstance(e, ValueError): return str(e)
     return type(e).__name__
+
 
 def follow_links(result, mode, seen=None, depth=0):
     seen = set() if seen is None else seen
@@ -1173,6 +1201,7 @@ def follow_links(result, mode, seen=None, depth=0):
         except Exception as e:
             result['code'] += f'\n\n-- ===== Link failed: {url} ({why(e)}) ====='
     return result
+
 
 def fetch(url):
     url = raw_link(url)
@@ -1194,9 +1223,7 @@ def fetch(url):
         finally: c.close()
     raise ValueError('redirects')
 
-# ============================================================
-# Bytecode (LuaJIT + Lua)
-# ============================================================
+
 def parse_bytecode(data):
     parts = []
     if data.startswith(b'\x1bLJ'):
@@ -1216,12 +1243,11 @@ def parse_bytecode(data):
         for s in strings: parts.append(f'-- {s[:300]}')
     return '\n'.join(parts)
 
-# ============================================================
-# Aggressive dump
-# ============================================================
+
 def _bytes_from_text(text):
     try: return text.encode('latin-1')
     except UnicodeEncodeError: return text.encode('utf-8', 'replace')
+
 
 def extract_strings_aggressive(data, min_len=5, max_out=1000):
     if len(data) > 5_000_000: data = data[:5_000_000]
@@ -1275,7 +1301,9 @@ def extract_strings_aggressive(data, min_len=5, max_out=1000):
             except Exception: pass
     return found[:max_out]
 
+
 class JobCancelled(Exception): pass
+
 
 def aggressive_dump(code, job=None):
     original = code
@@ -1362,13 +1390,14 @@ def aggressive_dump(code, job=None):
         final, note = best, f'✅ فك التشفير نجح (score={best_score})'
     else:
         final, note = original, '⚠️ ما قدرتش أفك التشفير — ده السورس الأصلي مع تقرير كامل'
-    analysis = ('\n\n-- ============ AGGRESSIVE DUMP REPORT v2.0 ============\n'
+    analysis = ('\n\n-- ============ AGGRESSIVE DUMP REPORT v2.1 ============\n'
                 '-- ' + '\n-- '.join(report[:50]) + '\n\n' + '\n\n'.join(sections[:25]))
-    output = (f'-- ============ MARAWAN AGGRESSIVE DUMP v2.0 ============\n'
+    output = (f'-- ============ MARAWAN AGGRESSIVE DUMP v2.1 ============\n'
               f'-- Detected: {", ".join(detected)}\n-- Status: {note}\n\n'
               f'-- ============ BEST RESULT ============\n{final}\n{analysis}\n')
     prog('انتهى', len(output))
     return {'code': output, 'note': note, 'detected': detected}
+
 
 def follow_links_aggressive(result, depth=0, max_depth=3, seen=None):
     if seen is None: seen = set()
@@ -1387,6 +1416,7 @@ def follow_links_aggressive(result, depth=0, max_depth=3, seen=None):
             result['code'] = result.get('code', '') + f'\n\n-- ===== LINK FAILED: {url} ({why(e)}) ====='
     return result
 
+
 def dump_worker(job, code):
     try:
         job['size'] = len(code); job['stage'] = 'بدء'
@@ -1403,10 +1433,9 @@ def dump_worker(job, code):
         job['done'] = True; job['stage'] = 'انتهى'
         db_job_save(job)
 
-# ============================================================
-# Cached deobfuscate
-# ============================================================
+
 _deobfuscate = deobfuscate
+
 
 def deobfuscate(src, mode):
     key = hashlib.sha256(f'{src}:{mode}'.encode('utf-8', 'replace')).hexdigest()
@@ -1420,155 +1449,262 @@ def deobfuscate(src, mode):
     except Exception: pass
     return result
 
-# ============================================================
-# Frontend with Monaco + SSE + Diff
-# ============================================================
+
 PAGE = '''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MARAWAN DEOBF v2.0</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.min.css">
-<style>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>MARAWAN DEOBF v2.1</title><style>
 :root{color-scheme:dark;--bg:#1b1035;--box:#120a26;--line:#4b3a7a;--ink:#f4f0ff;--dim:#b3a6d9;--hi:#7cf5d0;--go:#ff5d8f;--warn:#ffb347}
-*{box-sizing:border-box}body{margin:auto;max-width:1400px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.6 Tahoma,sans-serif}
-h1{direction:ltr;text-align:center;font:900 clamp(26px,7vw,48px)/1.1 "Arial Black",sans-serif;color:var(--hi);text-shadow:4px 4px 0 var(--go);margin:16px 0 4px}
-.sub{text-align:center;color:var(--dim);margin:0 0 20px}
+*{box-sizing:border-box}
+html,body{background:#1b1035 !important;color:#f4f0ff !important}
+body{margin:auto;max-width:1400px;padding:14px;font:16px/1.6 Tahoma,sans-serif}
+h1{direction:ltr;text-align:center;font:900 clamp(26px,7vw,48px)/1.1 "Arial Black",sans-serif;color:var(--hi);text-shadow:4px 4px 0 var(--go);margin:12px 0 4px}
+.sub{text-align:center;color:var(--dim);margin:0 0 18px;font-size:14px}
 main{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}@media(min-width:1000px){main{grid-template-columns:repeat(2,minmax(0,1fr))}}
-h2{font-size:17px;margin:0 0 6px;display:flex;justify-content:space-between;gap:8px}
+h2{font-size:16px;margin:0 0 6px;display:flex;justify-content:space-between;gap:8px;align-items:center}
 small{color:var(--dim);font-weight:normal}
-select,button{width:100%;margin:6px 0;padding:10px;border:2px solid var(--line);border-radius:10px;background:var(--box);color:var(--ink);font:inherit;cursor:pointer}
-button{font-weight:bold}
-#go{background:var(--go);border-color:var(--go);color:var(--bg);font-size:20px}
-button:disabled{opacity:.45;cursor:default}:focus-visible{outline:3px solid var(--hi)}
-.row{display:flex;gap:8px}#s{min-height:1.6em;color:var(--hi);margin:6px 0}#s.bad{color:var(--go)}
-#tags span{display:inline-block;border:1px solid var(--hi);border-radius:20px;padding:0 10px;margin:2px;direction:ltr;font-size:13px}
-#ask{border:2px dashed var(--go);border-radius:10px;padding:12px;margin-top:10px}
-.editor{height:46vh;min-height:280px;border:2px solid var(--line);border-radius:10px;overflow:hidden}
-.editor.drop{border-color:var(--hi);border-style:dashed}
-#o,#i{width:100%;height:100%}
-#progress{font-size:13px;color:var(--dim);margin:4px 0}
-#stage{font-weight:bold;color:var(--warn)}
-#diff-btn{background:var(--warn);border-color:var(--warn);color:var(--bg)}
+select,button{width:100%;margin:6px 0;padding:10px;border:2px solid #4b3a7a;border-radius:10px;background:#120a26 !important;color:#f4f0ff !important;font:inherit;-webkit-appearance:none;appearance:none}
+textarea{
+  width:100%;height:46vh;min-height:260px;margin:6px 0;
+  direction:ltr;text-align:left;
+  font:12.5px/1.45 Consolas,Menlo,monospace;
+  resize:vertical;white-space:pre;tab-size:4;
+  background:#120a26 !important;
+  background-color:#120a26 !important;
+  color:#f4f0ff !important;
+  -webkit-text-fill-color:#f4f0ff !important;
+  -webkit-appearance:none !important;
+  appearance:none !important;
+  caret-color:#f4f0ff;
+  padding:10px;
+  border:2px solid #4b3a7a;
+  border-radius:10px;
+  box-sizing:border-box;
+  -webkit-user-select:text;user-select:text;
+  opacity:1 !important;
+}
+textarea::placeholder{color:#6d5f99 !important;-webkit-text-fill-color:#6d5f99 !important;opacity:1}
+textarea:focus{outline:none;border-color:#7cf5d0}
+textarea.drop{border-color:#7cf5d0;border-style:dashed}
+button{cursor:pointer;font-weight:bold}
+#go{background:#ff5d8f !important;border-color:#ff5d8f !important;color:#1b1035 !important;font-size:18px}
+button:disabled{opacity:.45;cursor:default}
+.row{display:flex;gap:8px}.row>*{flex:1}
+#s{min-height:1.5em;color:var(--hi);margin:6px 0;font-size:14px}#s.bad{color:var(--go)}
+#tags span{display:inline-block;border:1px solid var(--hi);border-radius:20px;padding:0 10px;margin:2px;direction:ltr;font-size:12px}
+#ask{border:2px dashed #ff5d8f;border-radius:10px;padding:12px;margin-top:10px}
+#progress{font-size:13px;color:#b3a6d9;margin:6px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#stage{font-weight:bold;color:#ffb347;background:rgba(255,179,71,.12);padding:2px 8px;border-radius:6px}
+#diff-btn{background:#ffb347 !important;border-color:#ffb347 !important;color:#1b1035 !important}
+#bigwarn{background:rgba(255,93,143,.15);border:2px solid #ff5d8f;border-radius:10px;padding:10px;margin:6px 0;font-size:13px;color:#ff5d8f}
 </style></head><body>
-<h1>MARAWAN DEOBF</h1><p class="sub">فك تشفير سكربتات Lua و Luau — v2.0 PRO</p>
+<h1>MARAWAN DEOBF</h1><p class="sub">فك تشفير سكربتات Lua و Luau — v2.1 PRO</p>
 <main><section>
-<h2>السكربت <small id="count">0 / 800,000</small></h2>
-<div class="editor" id="i-editor"></div>
+<h2><span>السكربت</span><small id="count">0 / 800,000</small></h2>
+<div id="bigwarn" hidden></div>
+<textarea id="i" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="الصق الكود أو رابط raw أو loadstring، أو اسحب الملف هنا"></textarea>
 <div class="row"><button id="pick">رفع ملف</button><button id="clear">مسح الكل</button></div>
 <input type="file" id="f" accept=".lua,.luau,.txt" hidden>
 <label for="mode">طريقة الفك</label>
-<select id="mode"><option value="7">كامل ونظيف (الأفضل)</option><option value="0">تلقائي</option><option value="5">تشغيل معزول مع السجل</option><option value="4">تحليل بدون تشغيل</option><option value="2">تنظيف سريع</option></select>
+<select id="mode">
+<option value="7">كامل ونظيف (الأفضل)</option>
+<option value="0">تلقائي</option>
+<option value="5">تشغيل معزول مع السجل</option>
+<option value="4">تحليل بدون تشغيل</option>
+<option value="2">تنظيف سريع</option>
+</select>
 <button id="go">فك التشفير</button>
-<div id="ask" hidden><p>🔨 <b>Dump عنيف v2.0:</b> 5 استراتيجيات + SQLite persistence + SSE live + Monaco.</p>
+<div id="ask" hidden>
+<p>🔨 <b>Dump عنيف v2.1:</b> 5 استراتيجيات + SQLite + SSE live.</p>
 <p>⏱️ المدة: 3–15 دقيقة. <b>مستحيل يفشل.</b></p>
-<div class="row"><button id="yes">🚀 ابدأ Dump عنيف</button><button id="no">لا، فك سريع</button></div></div>
-<div id="progress" hidden><span id="stage">بدء</span> <span id="stats"></span></div>
+<div class="row"><button id="yes">🚀 ابدأ Dump عنيف</button><button id="no">لا، فك سريع</button></div>
+</div>
+<div id="progress" hidden><span id="stage">بدء</span><span id="stats"></span></div>
 </section><section>
-<h2>الناتج <small id="info"></small></h2>
-<div class="editor" id="o-editor"></div>
+<h2><span>الناتج</span><small id="info"></small></h2>
+<textarea id="o" readonly spellcheck="false" placeholder="الناتج يظهر هنا"></textarea>
 <div class="row"><button id="c">نسخ</button><button id="dl">تنزيل</button><button id="again">فكه مرة ثانية</button></div>
 <button id="diff-btn" hidden>🔍 عرض الفرق (Diff)</button>
 <p id="s" role="status"></p><div id="tags"></div>
 </section></main>
-<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/loader.js"></script>
 <script>
-require.config({paths:{vs:'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs'}});
-let editorI,editorO,monacoReady=false;
-require(['vs/editor/editor.main'],function(){
-  const opts={automaticLayout:true,fontSize:13,minimap:{enabled:false},scrollBeyondLastLine:false,wordWrap:'off'};
-  editorI=monaco.editor.create(document.getElementById('i-editor'),{...opts,language:'lua',value:localStorage.getItem('draft')||''});
-  editorO=monaco.editor.create(document.getElementById('o-editor'),{...opts,language:'lua',value:'',readOnly:true});
-  editorI.onDidChangeModelContent(()=>{localStorage.setItem('draft',editorI.getValue());sync()});
-  monacoReady=true;sync();
-});
-const $=id=>document.getElementById(id),MAX=800000;
-let ctl=null,es=null;
+const $=id=>document.getElementById(id),MAX=800000,BIG=300000;
+let ctl=null,es=null,job=null,bigCode=null;
 function say(t,bad){$('s').textContent=t;$('s').className=bad?'bad':''}
+function showBigWarn(msg){
+  const w=$('bigwarn');
+  if(msg){w.textContent=msg;w.hidden=false}else{w.hidden=true;w.textContent=''}
+}
+function getInput(){
+  if(bigCode)return bigCode;
+  return $('i').value;
+}
+function getInputLen(){
+  return bigCode?bigCode.length:$('i').value.length;
+}
 function sync(){
-  const n=monacoReady?editorI.getValue().length:0,has=monacoReady&&editorO.getValue().length>0;
+  const n=getInputLen(),has=!!$('o').value;
   $('count').textContent=n.toLocaleString('en')+' / '+MAX.toLocaleString('en');
-  for(const id of ['c','dl','again'])if(monacoReady)$(id).disabled=!has;
-  if(monacoReady)$('info').textContent=has?editorO.getValue().split(String.fromCharCode(10)).length+' سطر':'';
+  for(const id of ['c','dl','again'])$(id).disabled=!has;
+  $('info').textContent=has?$('o').value.split(String.fromCharCode(10)).length+' سطر':'';
+}
+function save(){
+  try{
+    if(bigCode){localStorage.removeItem('draft');localStorage.setItem('draft_big_len',String(bigCode.length))}
+    else{localStorage.setItem('draft',$('i').value);localStorage.removeItem('draft_big_len')}
+  }catch(e){}
 }
 async function load(x){
-  if(!x||!monacoReady)return;
+  if(!x)return;
   if(x.size>MAX)return say('الملف أكبر من 800KB',true);
-  editorI.setValue(await x.text());say('تم تحميل '+x.name);localStorage.setItem('draft',editorI.getValue());sync();
+  const text=await x.text();
+  if(text.length>BIG){
+    bigCode=text;
+    $('i').value='[الملف كبير: '+Math.round(text.length/1024)+'KB — '+text.length.toLocaleString('en')+' حرف]\\n\\nعلى الموبايل مش هنعرض المحتوى (عشان الأداء).\\nاضغط "فك التشفير" أو "Dump" مباشرة — الكود محفوظ في الذاكرة وجاهز.';
+    showBigWarn('⚠️ الملف كبير ('+Math.round(text.length/1024)+'KB) — النص مخفي عن العرض على الموبايل، بس شغال عادي في الفك والـ Dump.');
+    say('تم تحميل '+x.name+' ('+Math.round(text.length/1024)+'KB) — جاهز',false);
+  }else{
+    bigCode=null;
+    $('i').value=text;
+    showBigWarn('');
+    say('تم تحميل '+x.name);
+  }
+  save();sync();
 }
-$('pick').onclick=()=>$('f').click();$('f').onchange=()=>{load($('f').files[0]);$('f').value=''};
-document.ondragover=e=>{e.preventDefault();document.getElementById('i-editor').classList.add('drop')};
-document.ondragleave=()=>document.getElementById('i-editor').classList.remove('drop');
-document.ondrop=e=>{e.preventDefault();document.getElementById('i-editor').classList.remove('drop');load(e.dataTransfer.files[0])};
-$('clear').onclick=()=>{if(ctl)ctl.abort();if(es)es.close();if(monacoReady){editorI.setValue('');editorO.setValue('')}say('');sync()};
-$('again').onclick=()=>{if(monacoReady){editorI.setValue(editorO.getValue());sync();run()}};
-$('c').onclick=async()=>{try{await navigator.clipboard.writeText(editorO.getValue())}catch(e){}say('تم النسخ')};
-$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([editorO.getValue()]));a.download='result.lua';a.click();URL.revokeObjectURL(a.href)};
-$('diff-btn').onclick=()=>{window.open('/diff?','_blank')};
+$('pick').onclick=()=>$('f').click();
+$('f').onchange=()=>{load($('f').files[0]);$('f').value=''};
+document.ondragover=e=>{e.preventDefault();$('i').classList.add('drop')};
+document.ondragleave=()=>$('i').classList.remove('drop');
+document.ondrop=e=>{e.preventDefault();$('i').classList.remove('drop');load(e.dataTransfer.files[0])};
+$('i').addEventListener('paste',e=>{
+  const txt=(e.clipboardData||window.clipboardData).getData('text');
+  if(txt.length>BIG){
+    e.preventDefault();
+    bigCode=txt;
+    $('i').value='[كود كبير: '+Math.round(txt.length/1024)+'KB — '+txt.length.toLocaleString('en')+' حرف]\\n\\nالنص مخفي عن العرض على الموبايل.\\nاضغط "فك التشفير" أو "Dump" — الكود جاهز.';
+    showBigWarn('⚠️ الكود كبير ('+Math.round(txt.length/1024)+'KB) — جاهز للـ Dump بس مش معروض');
+    save();sync();
+  }
+});
+$('i').oninput=()=>{
+  const n=$('i').value.length;
+  if(n>BIG&&!bigCode){
+    showBigWarn('⚠️ الكود كبير ('+Math.round(n/1024)+'KB) — ممكن الموبايل يبطّأ.');
+  }else if(n<=BIG){showBigWarn('')}
+  save();sync();
+};
+$('clear').onclick=()=>{
+  if(ctl)ctl.abort();if(es){es.close();es=null}job=null;bigCode=null;
+  $('i').value='';$('o').value='';$('tags').textContent='';say('');save();sync();
+  $('go').textContent='فك التشفير';$('progress').hidden=true;showBigWarn('');
+};
+$('again').onclick=()=>{
+  const out=$('o').value;
+  if(out.length>BIG){bigCode=out;$('i').value='[نتيجة سابقة — '+Math.round(out.length/1024)+'KB]';showBigWarn('⚠️ النتيجة كبيرة — محفوظة في الذاكرة')}
+  else{bigCode=null;$('i').value=out;showBigWarn('')}
+  save();sync();run();
+};
+$('c').onclick=async()=>{
+  try{await navigator.clipboard.writeText($('o').value)}
+  catch(e){$('o').select();document.execCommand('copy')}
+  say('تم النسخ');
+};
+$('dl').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([$('o').value]));
+  a.download='result.lua';a.click();URL.revokeObjectURL(a.href);
+};
+$('diff-btn').onclick=()=>{
+  try{localStorage.setItem('result',$('o').value);localStorage.setItem('draft',bigCode||$('i').value)}catch(e){}
+  window.open('/diff','_blank');
+};
 async function run(){
   if(ctl){ctl.abort();return}
-  if(!monacoReady)return;const code=editorI.getValue();
+  const code=getInput();
   if(!code.trim())return say('الصق السكربت أول',true);
   if(code.length>MAX)return say('السكربت أكبر من 800KB',true);
   ctl=new AbortController();const t0=Date.now();
-  $('go').textContent='إلغاء';editorO.setValue('');$('tags').textContent='';sync();
-  const timer=setInterval(()=>say('جاري الفك... '+Math.round((Date.now()-t0)/1000)+'ث'),500);say('جاري الفك...');
+  $('go').textContent='إلغاء';$('o').value='';$('tags').textContent='';sync();
+  const timer=setInterval(()=>say('جاري الفك... '+Math.round((Date.now()-t0)/1000)+'ث'),500);
+  say('جاري الفك...');
   try{
-    const r=await fetch('/api?json=1',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,mode:+$('mode').value}),signal:ctl.signal});
-    const d=await r.json().catch(()=>({}));if(!r.ok||!d.code)throw new Error(d.error||'خطأ '+r.status);
-    clearInterval(timer);editorO.setValue(d.code);say(d.note);
+    const r=await fetch('/api?json=1',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({code,mode:+$('mode').value}),
+      signal:ctl.signal
+    });
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok||!d.code)throw new Error(d.error||'خطأ '+r.status);
+    clearInterval(timer);$('o').value=d.code;say(d.note);
     for(const x of d.detected){const e=document.createElement('span');e.textContent=x;$('tags').append(e)}
     $('diff-btn').hidden=false;
   }catch(e){clearInterval(timer);say(e.name=='AbortError'?'تم الإلغاء':e.message,true)}
   ctl=null;$('go').textContent='فك التشفير';sync();
 }
-let job=null;
 async function dump(){
-  $('ask').hidden=true;const code=editorI.getValue();
-  editorO.setValue('');$('tags').textContent='';sync();say('يبدأ الـ Dump العنيف...');
+  $('ask').hidden=true;
+  const code=getInput();
+  if(!code.trim())return say('الصق السكربت أول',true);
+  if(code.length>MAX)return say('السكربت أكبر من 800KB',true);
+  $('o').value='';$('tags').textContent='';sync();say('يبدأ الـ Dump العنيف...');
   try{
-    const r=await fetch('/dump',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
-    const d=await r.json();if(!r.ok)return say(d.error,true);
-    localStorage.setItem('job',d.id);watch(d.id);
-  }catch(e){say('تعذر الاتصال',true)}
+    const r=await fetch('/dump',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({code})
+    });
+    const d=await r.json();
+    if(!r.ok)return say(d.error,true);
+    try{localStorage.setItem('job',d.id)}catch(e){}
+    watch(d.id);
+  }catch(e){say('تعذر الاتصال بالسيرفر',true)}
 }
 function watch(id){
   job=id;$('go').textContent='إيقاف الـ Dump';$('progress').hidden=false;
-  if(es)es.close();
+  if(es){es.close();es=null}
   es=new EventSource('/dump/'+id+'/stream');
   es.onmessage=e=>{
     const d=JSON.parse(e.data);
-    if(d.done){
-      es.close();editorO.setValue(d.code||'');say(d.note||'انتهى');
-      $('progress').hidden=true;job=null;$('go').textContent='فك التشفير';sync();localStorage.removeItem('job');
-      return;
-    }
+    if(d.error){es.close();say(d.error,true);job=null;$('go').textContent='فك التشفير';return}
     $('stage').textContent=d.stage||'تحليل';
     $('stats').textContent='| '+Math.floor(d.seconds/60)+'د '+d.seconds%60+'ث | '+Math.round(d.size/1024)+'KB';
+    if(d.done){
+      es.close();$('o').value=d.code||'';say(d.note||'انتهى');
+      $('progress').hidden=true;job=null;$('go').textContent='فك التشفير';sync();
+      try{localStorage.removeItem('job')}catch(e){}
+    }
   };
-  es.onerror=()=>{es.close();say('انقطع الاتصال',true);job=null;$('go').textContent='فك التشفير'};
+  es.onerror=()=>{
+    es.close();say('انقطع الاتصال',true);job=null;
+    $('go').textContent='فك التشفير';$('progress').hidden=true;
+  };
 }
 $('go').onclick=()=>{
   if(job){fetch('/dump/'+job,{method:'DELETE'});return}
   if(ctl){ctl.abort();return}
-  if(!monacoReady||!editorI.getValue().trim())return say('الصق السكربت أول',true);
+  if(!getInput().trim())return say('الصق السكربت أول',true);
   $('ask').hidden=false;
 };
 $('yes').onclick=()=>{if(!job&&!ctl)dump()};
 $('no').onclick=()=>{$('ask').hidden=true;run()};
-try{const old=localStorage.getItem('job');if(old)watch(old)}catch(e){}
+try{
+  const old=localStorage.getItem('job');if(old)watch(old);
+  const draft=localStorage.getItem('draft')||'';
+  if(draft)$('i').value=draft;
+}catch(e){}
 document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key=='Enter')run()};
 sync();
 </script></body></html>'''
 
-# ============================================================
-# Routes
-# ============================================================
+
 @app.get('/')
 def home():
     return Response(PAGE, mimetype='text/html')
 
+
 @app.get('/health')
 def health():
-    return jsonify(status='ok', version='2.0', db=os.path.exists(DB_PATH))
+    return jsonify(status='ok', version='2.1', db=os.path.exists(DB_PATH))
+
 
 @app.get('/metrics')
 def metrics():
@@ -1576,13 +1712,15 @@ def metrics():
         total = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         active = con.execute("SELECT COUNT(*) FROM jobs WHERE done=0").fetchone()[0]
     return jsonify(jobs_total=total, jobs_active=active, cache_size=len(CACHE),
-                   slots_available=SLOTS._value, version='2.0')
+                   slots_available=SLOTS._value, version='2.1')
+
 
 @app.get('/test')
 def selftest():
     out = run_sandbox('local x = 1 x += 2 loadstring("print(" .. x .. ")")()')
     ok = 'LAYER' in out and 'print(3)' in out
     return Response(('SANDBOX OK\n' if ok else 'SANDBOX FAILED\n') + out, mimetype='text/plain')
+
 
 def limited():
     now = time.time()
@@ -1594,6 +1732,7 @@ def limited():
         HITS[ip] = recent + [now]
         db_job_delete_old()
     return False
+
 
 @app.post('/dump')
 def dump_start():
@@ -1616,6 +1755,7 @@ def dump_start():
     threading.Thread(target=dump_worker, args=(job, code), daemon=True).start()
     return jsonify(id=key)
 
+
 @app.route('/dump/<key>', methods=['GET', 'DELETE'])
 def dump_status(key):
     if request.method == 'DELETE':
@@ -1630,10 +1770,10 @@ def dump_status(key):
                    size=job['size'], stage=job.get('stage', 'تحليل'),
                    code=job.get('code'), note=job.get('note'))
 
+
 @app.get('/dump/<key>/stream')
 def dump_stream(key):
     def gen():
-        last_stage = None
         while True:
             job = db_job_load(key)
             if not job:
@@ -1648,22 +1788,33 @@ def dump_stream(key):
             time.sleep(1)
     return Response(stream_with_context(gen()), mimetype='text/event-stream')
 
+
 @app.get('/diff')
 def diff_view():
-    html = '''<!doctype html><html><head><meta charset="utf-8"><title>Diff</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/editor/editor.main.min.css">
-<style>body{margin:0;background:#1b1035}.grid{display:grid;grid-template-columns:1fr 1fr;gap:2px;height:100vh}</style>
-</head><body><div class="grid"><div id="left"></div><div id="right"></div></div>
-<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs/loader.js"></script>
+    html = '''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>Diff</title>
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;background:#1b1035 !important;color:#f4f0ff !important;font:14px Tahoma,sans-serif}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;height:100vh;padding:8px;box-sizing:border-box}
+textarea{
+  width:100%;height:100%;
+  background:#120a26 !important;background-color:#120a26 !important;
+  color:#f4f0ff !important;-webkit-text-fill-color:#f4f0ff !important;
+  border:2px solid #4b3a7a;border-radius:10px;
+  font:12.5px/1.45 Consolas,Menlo,monospace;
+  direction:ltr;text-align:left;padding:10px;resize:none;
+  -webkit-appearance:none;appearance:none;-webkit-user-select:text;user-select:text;
+}
+</style></head><body><div class="grid">
+<textarea id="left" readonly></textarea><textarea id="right" readonly></textarea></div>
 <script>
-require.config({paths:{vs:'https://cdn.jsdelivr.net/npm/monaco-editor@0.45.0/min/vs'}});
-require(['vs/editor/editor.main'],function(){
-  const left=monaco.editor.create(document.getElementById('left'),{language:'lua',automaticLayout:true,theme:'vs-dark',value:localStorage.getItem('draft')||''});
-  const right=monaco.editor.create(document.getElementById('right'),{language:'lua',automaticLayout:true,theme:'vs-dark',value:localStorage.getItem('result')||'',readOnly:true});
-  setInterval(()=>{left.setValue(localStorage.getItem('draft')||'');right.setValue(localStorage.getItem('result')||'')},1000);
-});
+try{
+  document.getElementById('left').value=localStorage.getItem('draft')||'';
+  document.getElementById('right').value=localStorage.getItem('result')||'';
+}catch(e){}
 </script></body></html>'''
     return Response(html, mimetype='text/html')
+
 
 @app.post('/api')
 def api():
@@ -1681,11 +1832,12 @@ def api():
         except (TypeError, ValueError): m = 4
         result = follow_links(deobfuscate(code, m), m)
         if request.args.get('json') == '1': result.pop('links', None)
-        result['code'] = '-- DEOBF BY WEBSITE V2.0{MARAWAN}\n\n' + result['code']
+        result['code'] = '-- DEOBF BY WEBSITE V2.1{MARAWAN}\n\n' + result['code']
         return jsonify(result)
     except Exception:
-        return jsonify(code='-- DEOBF BY WEBSITE V2.0{MARAWAN}\n-- ما قدرتش أفكه، ده السورس زي ما هو\n\n' + code,
+        return jsonify(code='-- DEOBF BY WEBSITE V2.1{MARAWAN}\n-- ما قدرتش أفكه، ده السورس زي ما هو\n\n' + code,
                        detected=['غير معروف'], note='الفك فشل، رجعتلك السورس الأصلي.')
+
 
 if __name__ == '__main__':
     if '--sandbox' in sys.argv: sandbox_child()
