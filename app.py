@@ -1,4 +1,4 @@
-"""MARAWAN DEOBF v2.3 — Fixed Cancel + Improved Engine"""
+"""MARAWAN DEOBF v2.3.1 — Fixed syntax + Cancel + Improved Engine"""
 import base64, codecs, hashlib, http.client, ipaddress, json, os, re, secrets, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.parse
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flask import Flask, Response, jsonify, request, stream_with_context
@@ -11,7 +11,7 @@ SLOTS = threading.BoundedSemaphore(2)
 LOCK = threading.RLock()
 HITS = {}
 CACHE = {}
-ACTIVE_JOBS = {}  # NEW: shared between worker & HTTP handlers for cancel
+ACTIVE_JOBS = {}
 DB_PATH = os.environ.get("DB_PATH", "/tmp/marawan_v23.db")
 JOB_TTL = 3600
 MAX_JOBS = 5
@@ -219,7 +219,6 @@ def fold_string_ops(t):
                     elif name == 'math.min' and len(v) >= 1 and all(x[0] == 'num' for x in args): r = ('num', str(min(v)))
                     elif name == 'math.max' and len(v) >= 1 and all(x[0] == 'num' for x in args): r = ('num', str(max(v)))
                     elif name == 'string.gsub' and len(v) == 3 and all(x[0] == 'str' for x in args):
-                        # Simple gsub folding - only literal patterns (no magic chars)
                         if not any(c in v[1] for c in '^$*+?()[]{}|\\'):
                             r = ('str', v[0].replace(v[1], v[2]))
                     if r: out.append(r); i = j + 1; continue
@@ -331,14 +330,11 @@ def fold_table_concat(t):
     return out
 
 
-# NEW: fold IIFEs (function() return X end)()
 def fold_iife(t):
     out, i = [], 0
     while i < len(t):
-        # Pattern: ( function ( ) return <expr> end ) ( )
         if (i + 8 < len(t) and t[i][1] == '(' and t[i+1][1] == 'function'
                 and t[i+2][1] == '(' and t[i+3][1] == ')' and t[i+4][1] == 'return'):
-            # Find matching 'end' for this function
             j = i + 5
             depth = 1
             end_pos = None
@@ -349,14 +345,10 @@ def fold_iife(t):
                     depth -= 1
                     if depth == 0:
                         end_pos = j; break
-                elif t[j][1] == 'repeat': pass
                 j += 1
             if end_pos and end_pos + 2 < len(t) and t[end_pos+1][1] == ')' and t[end_pos+2][1] == '(' and end_pos + 3 < len(t) and t[end_pos+3][1] == ')':
-                # Extract return expression
                 ret_expr = t[i+5:end_pos]
-                # Only fold if it's a simple expression (no commas, no statements)
                 if ret_expr and not any(x[1] in (',',';','local','return') for x in ret_expr):
-                    # Wrap in parens if needed
                     if len(ret_expr) > 1:
                         out += [('sym','(')] + ret_expr + [('sym',')')]
                     else:
@@ -531,7 +523,6 @@ def unwrap(t):
         return lex(v[2][1])
 
 
-# IMPROVED pretty() - fixes for ( after function, } glue, end in parens
 def pretty(t):
     lines, cur, depth, parens, header, prev = [], '', 0, 0, None, None
     def flush():
@@ -836,7 +827,7 @@ def deobfuscate(src, mode):
             t = fold_concat(fold_table_concat(inline_tables(fold_char(fold_bit32(fold_numbers(fold_string_ops(t)))))))
         if mode >= 7:
             t = propagate(fold_calls(t))
-            t = fold_concat(fold_table_concat(fold_iife(fold_strings(fold_char(fold_bit32(fold_numbers(fold_string_ops(t)))))))))
+            t = fold_concat(fold_table_concat(fold_iife(fold_strings(fold_char(fold_bit32(fold_numbers(fold_string_ops(t))))))))
         inner = unwrap(t) if mode >= 3 else None
         if inner is not None: t, layers = inner, layers + 1
         if mode >= 7:
@@ -1488,7 +1479,7 @@ class JobCancelled(Exception): pass
 
 def never_fail_output(original, detected, all_strings, urls, auth_info, bytecode_info='', best_partial=None):
     out = []
-    out.append('-- ============ MARAWAN DEOBF v2.3 — ANALYSIS ============')
+    out.append('-- ============ MARAWAN DEOBF v2.3.1 — ANALYSIS ============')
     out.append(f'-- Detected: {", ".join(detected)}')
     out.append(f'-- Original: {len(original)} chars')
     out.append('')
@@ -1536,7 +1527,7 @@ def aggressive_dump(code, job=None):
             job['stage'] = stage
             if size: job['size'] = size
             if job.get('stop'): raise JobCancelled()
-            try: db_job_save(job)  # periodic save
+            try: db_job_save(job)
             except Exception: pass
 
     def score(text):
@@ -1550,7 +1541,6 @@ def aggressive_dump(code, job=None):
         nonlocal best, best_score
         if not text: return
         s = score(text)
-        # Dedup by hash of first 500 chars
         h = hash(text[:500])
         if h in seen_sections: return
         seen_sections.add(h)
@@ -1670,9 +1660,9 @@ def aggressive_dump(code, job=None):
         note = '⚠️ تحليل فقط — التقرير تحت'
 
     auth_block = ('\n\n' + auth_info['bypass_lua']) if auth_info.get('bypass_lua') else ''
-    analysis = ('\n\n-- ============ REPORT v2.3 ============\n'
+    analysis = ('\n\n-- ============ REPORT v2.3.1 ============\n'
                 '-- ' + '\n-- '.join(report[:40]) + '\n\n' + '\n\n'.join(sections[:8]))
-    output = (f'-- ============ MARAWAN AGGRESSIVE DUMP v2.3 ============\n'
+    output = (f'-- ============ MARAWAN AGGRESSIVE DUMP v2.3.1 ============\n'
               f'-- Detected: {", ".join(detected)}\n-- Status: {note}\n\n'
               f'-- ============ BEST RESULT ============\n{final}{auth_block}\n{analysis}\n')
     prog('انتهى', len(output))
@@ -1697,7 +1687,6 @@ def follow_links_aggressive(result, depth=0, max_depth=3, seen=None):
     return result
 
 
-# FIXED: returns partial result on cancel
 def dump_worker(job, code):
     def _partial():
         best = job.get('best')
@@ -1730,7 +1719,7 @@ def dump_worker(job, code):
     finally:
         job['done'] = True; job['stage'] = 'انتهى'
         db_job_save(job)
-        ACTIVE_JOBS.pop(job['id'], None)  # cleanup shared state
+        ACTIVE_JOBS.pop(job['id'], None)
 
 
 _deobfuscate = deobfuscate
@@ -1740,11 +1729,9 @@ def deobfuscate(src, mode):
     key = hashlib.sha256(f'{src}:{mode}:v23'.encode('utf-8', 'replace')).hexdigest()
     cached = db_cache_get(key)
     if cached: return cached
-    # RAISED threshold 500KB → 2MB
     if len(src) > 2_000_000:
         detected = [n for n, p in SIGNS if re.search(p, src)] or ['غير معروف']
         try:
-            # Deobfuscate first 2MB only
             head = src[:2_000_000]
             static_result = _deobfuscate(head, 5)
             strings = extract_strings_aggressive(_bytes_from_text(src), min_len=4, max_out=2000)
@@ -1771,7 +1758,7 @@ def deobfuscate(src, mode):
 PAGE = '''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>MARAWAN DEOBF v2.3</title><style>
+<title>MARAWAN DEOBF v2.3.1</title><style>
 :root{color-scheme:dark;--bg:#1b1035;--box:#120a26;--line:#4b3a7a;--ink:#f4f0ff;--dim:#b3a6d9;--hi:#7cf5d0;--go:#ff5d8f;--warn:#ffb347}
 *{box-sizing:border-box}
 html,body{background:#1b1035 !important;color:#f4f0ff !important}
@@ -1801,7 +1788,7 @@ button:disabled{opacity:.45;cursor:default}
 #authbox h3{color:#7cf5d0;margin:0 0 6px;font-size:14px}
 #authbox code{background:#120a26;padding:1px 6px;border-radius:4px;color:#f4f0ff;direction:ltr;display:inline-block;font-size:12px}
 </style></head><body>
-<h1>MARAWAN DEOBF</h1><p class="sub">v2.3 — Cancel Fixed + Improved Engine</p>
+<h1>MARAWAN DEOBF</h1><p class="sub">v2.3.1 — Fixed + Cancel + Improved Engine</p>
 <main><section>
 <h2><span>السكربت</span><small id="count">0 / 7,340,032</small></h2>
 <div id="bigwarn" hidden></div>
@@ -1818,7 +1805,7 @@ button:disabled{opacity:.45;cursor:default}
 </select>
 <button id="go">فك التشفير</button>
 <div id="ask" hidden>
-<p>🔨 <b>Dump عنيف v2.3:</b> 6 استراتيجيات + كسر Auth + إمكانية الإيقاف في أي وقت.</p>
+<p>🔨 <b>Dump عنيف v2.3.1:</b> 6 استراتيجيات + كسر Auth + إمكانية الإيقاف في أي وقت.</p>
 <div class="row"><button id="yes">🚀 ابدأ Dump</button><button id="no">لا، فك سريع</button></div>
 </div>
 <div id="progress" hidden><span id="stage">بدء</span><span id="stats"></span></div>
@@ -1870,7 +1857,7 @@ def home(): return Response(PAGE, mimetype='text/html')
 
 
 @app.get('/health')
-def health(): return jsonify(status='ok', version='2.3', db=os.path.exists(DB_PATH))
+def health(): return jsonify(status='ok', version='2.3.1', db=os.path.exists(DB_PATH))
 
 
 @app.get('/metrics')
@@ -1879,7 +1866,7 @@ def metrics():
         total = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         active = con.execute("SELECT COUNT(*) FROM jobs WHERE done=0").fetchone()[0]
     return jsonify(jobs_total=total, jobs_active=active, active_in_memory=len(ACTIVE_JOBS),
-                   cache_size=len(CACHE), slots_available=SLOTS._value, version='2.3')
+                   cache_size=len(CACHE), slots_available=SLOTS._value, version='2.3.1')
 
 
 @app.get('/test')
@@ -1919,7 +1906,7 @@ def dump_start():
         job = {'id': key, 'start': time.time(), 'size': 0, 'done': False, 'stop': False,
                'stage': 'بدء', 'ip': request.remote_addr or '', 'best': None, 'best_score': -1}
         db_job_save(job)
-        ACTIVE_JOBS[key] = job  # FIX: shared dict BEFORE thread starts
+        ACTIVE_JOBS[key] = job
     threading.Thread(target=dump_worker, args=(job, code), daemon=True).start()
     return jsonify(id=key)
 
@@ -1927,7 +1914,6 @@ def dump_start():
 @app.route('/dump/<key>', methods=['GET', 'DELETE'])
 def dump_status(key):
     if request.method == 'DELETE':
-        # FIX: modify the SAME dict the worker is using
         if key in ACTIVE_JOBS:
             ACTIVE_JOBS[key]['stop'] = True
         job = db_job_load(key)
@@ -1988,10 +1974,10 @@ def api():
         except (TypeError, ValueError): m = 4
         result = follow_links(deobfuscate(code, m), m)
         if request.args.get('json') == '1': result.pop('links', None)
-        result['code'] = '-- DEOBF BY WEBSITE V2.3{MARAWAN}\n\n' + result['code']
+        result['code'] = '-- DEOBF BY WEBSITE V2.3.1{MARAWAN}\n\n' + result['code']
         return jsonify(result)
     except Exception:
-        return jsonify(code='-- DEOBF BY WEBSITE V2.3{MARAWAN}\n-- ما قدرتش أفكه\n\n' + code,
+        return jsonify(code='-- DEOBF BY WEBSITE V2.3.1{MARAWAN}\n-- ما قدرتش أفكه\n\n' + code,
                        detected=['غير معروف'], note='الفك فشل', auth={})
 
 
