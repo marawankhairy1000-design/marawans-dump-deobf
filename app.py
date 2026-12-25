@@ -1,94 +1,174 @@
-"""MARAWAN DEOBF v2.1 - Production Lua/Luau deobfuscator.
-CHANGELOG v2.1:
-  + Fixed iOS Safari white textarea bug (-webkit-text-fill-color + appearance)
-  + Large code handling (bigCode variable, skip DOM rendering for >300KB)
-  + Paste handler for large clipboard content
-  + SQLite persistence + SSE + Aggressive dump + LuaJIT bytecode
 """
-import base64, codecs, hashlib, http.client, ipaddress, json, os, re, secrets, sqlite3, subprocess, sys, tempfile, threading, time, urllib.parse
+MARAWAN DEOBF v3.0 — Single-file SaaS Platform.
+- Auth (register/login/sessions/plans/admin)
+- Lua/Luau deobfuscation pipeline with stage reporting
+- MARAWAN AUTH ANALYZER (real pattern-based analysis)
+- Subprocess sandbox (lupa)
+- SSE live progress + SQLite jobs
+- Modern SPA UI (dark/light, AR/EN, RTL, editor)
+"""
+import base64, codecs, hashlib, http.client, ipaddress, json, os, re, secrets, sqlite3
+import subprocess, sys, tempfile, threading, time, urllib.parse
+from functools import wraps
+from contextlib import contextmanager
+
+from flask import Flask, Response, jsonify, request, session, g, stream_with_context
+from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
-from flask import Flask, Response, jsonify, request, stream_with_context
+
+# ============================================================ CONFIG
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me-in-prod")
+DB_PATH    = os.environ.get("DB_PATH", "./data/marawan.db")
+ENV        = os.environ.get("ENV", "development")
+PORT       = int(os.environ.get("PORT", 5000))
+MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD", 4 * 1024 * 1024))
+
+PLANS = {
+    "free":     {"max_bytes": 200_000,  "jobs_per_day": 5,   "label": "Free"},
+    "pro":      {"max_bytes": 800_000,  "jobs_per_day": 50,  "label": "Pro"},
+    "business": {"max_bytes": 2_000_000,"jobs_per_day": 500, "label": "Business"},
+}
+ADMIN_EMAIL    = os.environ.get("ADMIN_EMAIL", "").lower().strip()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
 app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
-app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+app.config.update(
+    SECRET_KEY=SECRET_KEY,
+    MAX_CONTENT_LENGTH=MAX_UPLOAD,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=(ENV == "production"),
+)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
-SLOTS = threading.BoundedSemaphore(2)
-LOCK = threading.RLock()
-HITS = {}
-CACHE = {}
-DB_PATH = os.environ.get("DB_PATH", "/tmp/marawan_v2.db")
-DUMP_LIMIT = 20 * 60
-JOB_TTL = 3600
-MAX_JOBS = 5
+# ============================================================ DB
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  role TEXT DEFAULT 'user',
+  plan TEXT DEFAULT 'free',
+  plan_expires REAL DEFAULT 0,
+  created REAL NOT NULL,
+  last_login REAL,
+  email_verified INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, user_id INTEGER, kind TEXT NOT NULL,
+  start REAL NOT NULL, done INTEGER DEFAULT 0, stop INTEGER DEFAULT 0,
+  size INTEGER DEFAULT 0, stage TEXT DEFAULT '', code TEXT,
+  note TEXT, meta TEXT, ip TEXT
+);
+CREATE TABLE IF NOT EXISTS usage_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER DEFAULT 0,
+  UNIQUE(user_id, day, kind)
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  action TEXT, detail TEXT, ip TEXT, ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_id, start);
+CREATE INDEX IF NOT EXISTS idx_jobs_done ON jobs(done, start);
+"""
 
+def _conn():
+    c = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA foreign_keys=ON")
+    return c
 
-def _db():
-    con = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    return con
-
+@contextmanager
+def db():
+    c = _conn()
+    try: yield c; c.commit()
+    except Exception: c.rollback(); raise
+    finally: c.close()
 
 def init_db():
-    with _db() as con:
-        con.executescript("""
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY, start REAL, done INTEGER DEFAULT 0,
-                stop INTEGER DEFAULT 0, size INTEGER DEFAULT 0,
-                stage TEXT, code TEXT, note TEXT, ip TEXT
-            );
-            CREATE TABLE IF NOT EXISTS cache (
-                key TEXT PRIMARY KEY, data TEXT, ts REAL
-            );
-        """)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    with db() as c: c.executescript(SCHEMA)
 
+def now(): return time.time()
+def today(): return time.strftime("%Y-%m-%d", time.gmtime())
 
-def db_job_save(job):
-    with _db() as con:
-        con.execute(
-            "INSERT OR REPLACE INTO jobs(id,start,done,stop,size,stage,code,note,ip) VALUES(?,?,?,?,?,?,?,?,?)",
-            (job["id"], job["start"], int(job["done"]), int(job.get("stop", False)),
-             job.get("size", 0), job.get("stage", ""), job.get("code"), job.get("note"),
-             job.get("ip", "")))
+def audit(uid, action, detail="", ip=""):
+    with db() as c: c.execute(
+        "INSERT INTO audit_log(user_id,action,detail,ip,ts) VALUES(?,?,?,?,?)",
+        (uid, action, detail[:500], ip, now()))
 
+def bump_usage(uid, kind):
+    with db() as c:
+        c.execute("""INSERT INTO usage_log(user_id,day,kind,count) VALUES(?,?,?,1)
+                     ON CONFLICT(user_id,day,kind) DO UPDATE SET count=count+1""",
+                  (uid, today(), kind))
+        r = c.execute("SELECT count FROM usage_log WHERE user_id=? AND day=? AND kind=?",
+                      (uid, today(), kind)).fetchone()
+        return r["count"] if r else 0
 
-def db_job_load(jid):
-    with _db() as con:
-        r = con.execute(
-            "SELECT id,start,done,stop,size,stage,code,note,ip FROM jobs WHERE id=?",
-            (jid,)).fetchone()
-    if not r:
-        return None
-    return {"id": r[0], "start": r[1], "done": bool(r[2]), "stop": bool(r[3]),
-            "size": r[4], "stage": r[5] or "", "code": r[6], "note": r[7], "ip": r[8]}
+def get_usage(uid, kind):
+    with db() as c:
+        r = c.execute("SELECT count FROM usage_log WHERE user_id=? AND day=? AND kind=?",
+                      (uid, today(), kind)).fetchone()
+        return r["count"] if r else 0
 
+# ============================================================ AUTH
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-def db_job_delete_old():
-    with _db() as con:
-        con.execute("DELETE FROM jobs WHERE done=1 AND start < ?", (time.time() - JOB_TTL,))
-        con.execute("DELETE FROM cache WHERE ts < ?", (time.time() - 600,))
+def bootstrap_admin():
+    if not (ADMIN_EMAIL and ADMIN_PASSWORD): return
+    with db() as c:
+        if c.execute("SELECT 1 FROM users WHERE email=?", (ADMIN_EMAIL,)).fetchone(): return
+        c.execute("INSERT INTO users(email,password_hash,role,plan,created,email_verified) VALUES(?,?,'admin','business',?,1)",
+                  (ADMIN_EMAIL, generate_password_hash(ADMIN_PASSWORD), now()))
 
+def current_user():
+    uid = session.get("uid")
+    if not uid: return None
+    with db() as c:
+        r = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    return dict(r) if r else None
 
-def db_cache_get(key):
-    with _db() as con:
-        r = con.execute("SELECT data,ts FROM cache WHERE key=?", (key,)).fetchone()
-    if not r or time.time() - r[1] > 300:
-        return None
-    try:
-        return json.loads(r[0])
-    except Exception:
-        return None
+def plan_of(user):
+    if not user: return PLANS["free"]
+    return PLANS.get(user.get("plan") or "free", PLANS["free"])
 
+def login_required(fn):
+    @wraps(fn)
+    def w(*a, **kw):
+        u = current_user()
+        if not u: return jsonify(error="login required"), 401
+        g.user = u
+        return fn(*a, **kw)
+    return w
 
-def db_cache_set(key, value):
-    with _db() as con:
-        con.execute("INSERT OR REPLACE INTO cache(key,data,ts) VALUES(?,?,?)",
-                    (key, json.dumps(value, ensure_ascii=False), time.time()))
+def admin_required(fn):
+    @wraps(fn)
+    def w(*a, **kw):
+        u = current_user()
+        if not u: return jsonify(error="login required"), 401
+        if u.get("role") != "admin": return jsonify(error="admin only"), 403
+        g.user = u
+        return fn(*a, **kw)
+    return w
 
+# ============================================================ RATE LIMIT
+_RL = {}
+_RL_LOCK = threading.Lock()
+RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", 30))
 
-init_db()
+def rate_limited():
+    ip = request.remote_addr or "?"
+    t = time.time()
+    with _RL_LOCK:
+        if len(_RL) > 5000: _RL.clear()
+        recent = [x for x in _RL.get(ip, []) if t - x < 60]
+        if len(recent) >= RATE_PER_MIN: return True
+        _RL[ip] = recent + [t]
+    return False
 
+# ============================================================ LEXER & FOLDING
 TOKEN = re.compile(r'''
  (?P<com>--\[(?P<ce>=*)\[.*?\](?P=ce)\]|--[^\n]*)
 |(?P<long>\[(?P<le>=*)\[.*?\](?P=le)\])
@@ -98,10 +178,10 @@ TOKEN = re.compile(r'''
 |(?P<name>[A-Za-z_]\w*)
 |(?P<sym>\.\.\.|\.\.=|//=|\.\.|==|~=|<=|>=|::|->|//|<<|>>|[-+*/%^]=|\S)
 ''', re.S | re.X)
+
 ESC = {'n':'\n','t':'\t','r':'\r','a':'\a','b':'\b','f':'\f','v':'\v','\\':'\\','"':'"',"'":"'",'\n':'\n'}
 KEYWORDS = set('and break do else elseif end false for function goto if in local nil not or repeat return then true until while continue'.split())
 ARITH = {'+','-','*','/','%','^','//'}
-
 
 def unescape(body):
     def rep(m):
@@ -112,7 +192,6 @@ def unescape(body):
         if e[0] == 'z': return ''
         return ESC.get(e, '\\' + e)
     return re.sub(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|\d{1,3}|z\s*|.)', rep, body, flags=re.S)
-
 
 def lex(src):
     out = []
@@ -126,19 +205,16 @@ def lex(src):
         else: out.append((k, v))
     return out
 
-
 def quote(s):
     try: text = s.encode('latin-1').decode('utf-8')
     except UnicodeError: text = s
     r = {'\\':'\\\\','"':'\\"','\n':'\\n','\r':'\\r','\t':'\\t'}
     return '"' + ''.join(r.get(c) or (c if c.isprintable() else '\\%03d' % (ord(c) & 255)) for c in text) + '"'
 
-
 def number(v):
     v = v.replace('_', '')
     if v[:2].lower() in ('0x', '0b'): return int(v, 0)
     return float(v) if any(c in v for c in '.eE') else int(v)
-
 
 def fold_numbers(t):
     before = {None,'(',',','[','{','=',';','return','and','or','then','do','else','==','~=','<','>','<=','>=','..','if','while','elseif','until','in'}
@@ -191,7 +267,6 @@ def fold_numbers(t):
         out.append(t[i]); i += 1
     return out
 
-
 def fold_string_ops(t):
     out, i = [], 0
     while i < len(t):
@@ -222,12 +297,13 @@ def fold_string_ops(t):
         out.append(t[i]); i += 1
     return out
 
-
 def fold_bit32(t):
     funcs = {'band': lambda a, b: a & b, 'bor': lambda a, b: a | b, 'bxor': lambda a, b: a ^ b}
     out, i = [], 0
     while i < len(t):
-        if (i + 4 < len(t) and t[i][1] == 'bit32' and t[i+1][1] == '.' and t[i+2][1] in (*funcs, 'bnot', 'lshift', 'rshift') and t[i+3][1] == '(' and not (out and out[-1][1] in ('.',':'))):
+        if (i + 4 < len(t) and t[i][1] == 'bit32' and t[i+1][1] == '.' and
+            t[i+2][1] in (*funcs, 'bnot', 'lshift', 'rshift') and t[i+3][1] == '(' and
+            not (out and out[-1][1] in ('.',':'))):
             name, j, args, expect = t[i+2][1], i+4, [], True
             while j < len(t) and len(args) < 8:
                 if t[j][0] != 'num': expect = False; break
@@ -250,7 +326,6 @@ def fold_bit32(t):
         out.append(t[i]); i += 1
     return out
 
-
 def fold_char(t):
     out, i = [], 0
     while i < len(t):
@@ -268,21 +343,19 @@ def fold_char(t):
         out.append(t[i]); i += 1
     return out
 
-
 def fold_concat(t):
     out, i = [], 0
     while i < len(t):
-        if (t[i][0] == 'str' and i+2 < len(t) and t[i+1][1] == '..' and t[i+2][0] == 'str'
-                and not (out and out[-1][1] in ARITH | {'#','not'})
-                and not (i+3 < len(t) and t[i+3][1] in ARITH)):
+        if (t[i][0] == 'str' and i+2 < len(t) and t[i+1][1] == '..' and t[i+2][0] == 'str' and
+            not (out and out[-1][1] in ARITH | {'#','not'}) and
+            not (i+3 < len(t) and t[i+3][1] in ARITH)):
             parts = [t[i][1], t[i+2][1]]; i += 3
-            while (i+1 < len(t) and t[i][1] == '..' and t[i+1][0] == 'str'
-                   and not (i+2 < len(t) and t[i+2][1] in ARITH)):
+            while (i+1 < len(t) and t[i][1] == '..' and t[i+1][0] == 'str' and
+                   not (i+2 < len(t) and t[i+2][1] in ARITH)):
                 parts.append(t[i+1][1]); i += 2
             out.append(('str', ''.join(parts))); continue
         out.append(t[i]); i += 1
     return out
-
 
 def fold_strings(t):
     funcs = {'reverse': lambda x: x[::-1],
@@ -291,24 +364,25 @@ def fold_strings(t):
     out, i = [], 0
     while i < len(t):
         m = t[i:i+7]
-        if (len(m) == 7 and m[0][1] == '(' and m[1][0] == 'str' and m[2][1] == ')' and m[3][1] == ':' and m[4][1] in funcs
-                and m[5][1] == '(' and m[6][1] == ')' and not (out and (out[-1][1] in (')', ']') or out[-1][0] == 'str' or out[-1][0] == 'name' and out[-1][1] not in KEYWORDS))):
+        if (len(m) == 7 and m[0][1] == '(' and m[1][0] == 'str' and m[2][1] == ')' and
+            m[3][1] == ':' and m[4][1] in funcs and m[5][1] == '(' and m[6][1] == ')' and
+            not (out and (out[-1][1] in (')', ']') or out[-1][0] == 'str' or
+                  out[-1][0] == 'name' and out[-1][1] not in KEYWORDS))):
             out.append(('str', funcs[m[4][1]](m[1][1]))); i += 7; continue
         w = t[i:i+6]
-        if (len(w) == 6 and w[0][1] == 'string' and w[1][1] == '.' and w[2][1] in funcs and w[3][1] == '('
-                and w[4][0] == 'str' and w[5][1] == ')' and not (out and out[-1][1] in ('.',':'))):
+        if (len(w) == 6 and w[0][1] == 'string' and w[1][1] == '.' and w[2][1] in funcs and
+            w[3][1] == '(' and w[4][0] == 'str' and w[5][1] == ')' and
+            not (out and out[-1][1] in ('.',':'))):
             out.append(('str', funcs[w[2][1]](w[4][1]))); i += 6; continue
         out.append(t[i]); i += 1
     return out
 
-
 def fold_table_concat(t):
     out, i = [], 0
     while i < len(t):
-        if (i + 5 < len(t) and [x[1] for x in t[i:i+4]] == ['table', '.', 'concat', '(']
-                and t[i+4][1] == '{' and not (out and out[-1][1] in ('.',':'))):
-            j, values = i + 5, []
-            valid = True
+        if (i + 5 < len(t) and [x[1] for x in t[i:i+4]] == ['table', '.', 'concat', '('] and
+            t[i+4][1] == '{' and not (out and out[-1][1] in ('.',':'))):
+            j, values, valid = i + 5, [], True
             while j < len(t) and t[j][1] != '}':
                 if t[j][0] != 'str': valid = False; break
                 values.append(t[j][1]); j += 1
@@ -316,15 +390,13 @@ def fold_table_concat(t):
                 if j < len(t) and t[j][1] == '}': break
                 valid = False; break
             if valid and j < len(t) and t[j][1] == '}':
-                j += 1
-                sep = ''
+                j += 1; sep = ''
                 if j < len(t) and t[j][1] == ',' and j + 2 < len(t) and t[j+1][0] == 'str' and t[j+2][1] == ')': sep = t[j+1][1]; j += 3
                 elif j < len(t) and t[j][1] == ')': j += 1
                 else: out.append(t[i]); i += 1; continue
                 out.append(('str', sep.join(values))); i = j; continue
         out.append(t[i]); i += 1
     return out
-
 
 def inline_tables(t):
     for i in range(len(t) - 4):
@@ -349,10 +421,8 @@ def inline_tables(t):
             return out
     return t
 
-
 JUNK = re.compile(r'_0x[0-9a-fA-F]+|[Il1_]{3,}|[Oo0_]{3,}|(?=\w*\d)(?=\w*[a-z])(?=\w*[A-Z])\w{10,}')
 BUILTINS = {'print','warn','error','pairs','ipairs','type','tostring','tonumber','string','table','math','game','loadstring','pcall'}
-
 
 def declared_names(t):
     found = set()
@@ -368,7 +438,6 @@ def declared_names(t):
             if j + 1 < len(t) and t[j+1][1] == ',': j += 2
             else: break
     return found
-
 
 def simplify(t):
     declared, out, i = declared_names(t), [], 0
@@ -408,7 +477,6 @@ def simplify(t):
         result.append((k, v))
     return result
 
-
 def _const_str_expr(tokens):
     if not tokens: return None
     t = tokens
@@ -417,7 +485,6 @@ def _const_str_expr(tokens):
         t = fold_concat(fold_table_concat(fold_string_ops(fold_strings(fold_char(fold_bit32(fold_numbers(t)))))))
         if t == before: break
     return t[0][1] if len(t) == 1 and t[0][0] == 'str' else None
-
 
 def expand_loads(t):
     counts = {}
@@ -449,8 +516,8 @@ def expand_loads(t):
         t = out
     out, i, opened = [], 0, 0
     while i < len(t):
-        if (t[i][1] in ('loadstring','load') and i+3 < len(t) and t[i+1][1] == '(' and t[i+3][1] == ')'
-                and not (out and out[-1][1] in ('.',':','function'))):
+        if (t[i][1] in ('loadstring','load') and i+3 < len(t) and t[i+1][1] == '(' and
+            t[i+3][1] == ')' and not (out and out[-1][1] in ('.',':','function'))):
             arg = t[i+2]
             code = arg[1] if arg[0] == 'str' else None
             if code is not None and code[:1] != '\x1b':
@@ -460,11 +527,11 @@ def expand_loads(t):
                     if out and (out[-1][0] in ('num','str') or out[-1][1] in (')',']','}','end')
                                 or out[-1][0] == 'name' and out[-1][1] not in KEYWORDS):
                         out.append(('sym', ';'))
-                    out += [('sym','('), ('name','function'), ('sym','('), ('sym','...'), ('sym',')'), *inner, ('name','end'), ('sym',')')]
+                    out += [('sym','('), ('name','function'), ('sym','('), ('sym','...'), ('sym',')'),
+                            *inner, ('name','end'), ('sym',')')]
                     i += 4; opened += 1; continue
         out.append(t[i]); i += 1
     return out, opened
-
 
 def peel(t):
     head, tail = ['(', 'function', '(', '...', ')'], ['end', ')', '(', ')']
@@ -481,14 +548,13 @@ def peel(t):
             if depth == 0: return t
         t = t[a+5:b-4]
 
-
 def unwrap(t):
     v = [x for x in t if x[1] != ';' or x[0] == 'str']
     if v and v[0][1] == 'return': v = v[1:]
     if (len(v) >= 6 and v[0][1] in ('loadstring','load') and v[1][1] == '(' and v[2][0] == 'str'
             and [x[1] for x in v[3:]] == [')','(',')']):
         return lex(v[2][1])
-
+    return None
 
 def pretty(t):
     lines, cur, depth, parens, header, prev = [], '', 0, 0, None, None
@@ -521,58 +587,32 @@ def pretty(t):
     flush()
     return '\n'.join(lines)
 
-
 SIGNS = [
     ('Lua bytecode', r'\\27Lua|\\x1bLua|\x1bLua|\x1bLJ'),
     ('Luraph', r'(?i)luraph|LPH[!_$%&|~+]|LPH_OBFUSCATED|LPH_JIT'),
-    ('Moonveil', r'(?i)moonveil|MoonVeil'),
-    ('MoonSec', r'(?i)moonsec|moonsec_v'),
-    ('IronBrew', r'(?i)ironbrew|IronBrikked|IB2'),
-    ('Prometheus', r'(?i)prometheus|Prometheus v'),
+    ('Moonveil', r'(?i)moonveil'),
+    ('MoonSec', r'(?i)moonsec'),
+    ('IronBrew', r'(?i)ironbrew|IB2'),
+    ('Prometheus', r'(?i)prometheus'),
     ('WeAreDevs', r'(?i)wearedevs|WAD_OBF'),
-    ('PSU', r'(?i)psu_?obf|psu_'),
-    ('Luraph-like VM', r'function%s*\(\s*\)\s*local%s+[A-Za-z_]+%s*=%s*\{'),
+    ('PSU', r'(?i)psu_?obf'),
     ('loadstring', r'\bloadstring\s*\('),
     ('string.char', r'string\.char\s*\('),
     ('XOR', r'bxor|bit32\.bxor'),
-    ('Reversed string', r'string\.reverse|:reverse\('),
+    ('Reversed', r'string\.reverse|:reverse\('),
     ('Remote loader', r'HttpGet|performHttpRequest'),
     ('Escaped strings', r'(\\\d{2,3}|\\x[0-9a-fA-F]{2}){6,}'),
-    ('VM interpreter', r'while\s+true\s+do.*?pcall|getfenv\(\)\.'),
+    ('VM interpreter', r'while\s+true\s+do.*?pcall'),
 ]
-
 
 def readable(s):
     return len(s) >= 6 and sum(c.isprintable() or c in '\r\n\t' for c in s) / len(s) > .95
-
 
 def _looks_like_lua(text):
     if not text or len(text) < 8: return False
     hits = len(re.findall(r'\b(function|local|return|if|then|end|for|while|game|GetService|loadstring|print)\b', text))
     symbols = sum(text.count(x) for x in ('=', '(', ')', '.', ';'))
     return hits >= 1 and symbols >= 2 and sum(c.isprintable() or c in '\r\n\t' for c in text) / len(text) > .92
-
-
-def hidden_strings(strings):
-    found = []
-    for s in strings[:3000]:
-        if 12 <= len(s) <= 100000 and len(s) % 4 == 0 and re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', s):
-            try:
-                d = base64.b64decode(s, validate=True).decode('latin-1')
-                if readable(d): found.append('base64: ' + quote(d[:2000]))
-            except ValueError: pass
-        elif 20 <= len(s) <= 5000 and not readable(s):
-            data = s.encode('latin-1', 'ignore')
-            for key in range(1, 256):
-                d = bytes(b ^ key for b in data).decode('latin-1')
-                if re.search(r'https?://|\bfunction\b|\blocal \w|game:|GetService', d):
-                    found.append(f'XOR {key}: ' + quote(d[:2000])); break
-    for s in strings[:3000]:
-        if 12 <= len(s) <= 5000:
-            for label, d in (('ROT13', codecs.encode(s, 'rot13')), ('XOR 0xAA', ''.join(chr(ord(c) ^ 0xAA) for c in s))):
-                if d != s and re.search(r'https?://|\bfunction\b|\blocal \w|GetService', d): found.append(f'{label}: ' + quote(d[:2000]))
-    return list(dict.fromkeys(found))[:200]
-
 
 def decode_encoded_literals(tokens):
     out = []
@@ -598,7 +638,6 @@ def decode_encoded_literals(tokens):
         decoded = next((x for x in candidates if x != value and _looks_like_lua(x)), None)
         out.append(('str', decoded) if decoded is not None else (kind, value))
     return out
-
 
 def propagate(t):
     if any(t[i][1] == 'if' and i and t[i-1][1] in ('=','(',',','return','{','..','and','or') for i in range(len(t))): return t
@@ -644,7 +683,6 @@ def propagate(t):
         else: out.append(consts[i])
     return out
 
-
 def fold_calls(t):
     own = declared_names(t) | {t[i][1] for i in range(len(t) - 1) if t[i+1][1] == '='}
     out, i = [], 0
@@ -678,63 +716,267 @@ def fold_calls(t):
         out.append(t[i]); i += 1
     return out
 
-
-def deobfuscate(src, mode):
+# ============================================================ DEOBF PIPELINE (STAGED)
+def deobfuscate(src, mode=7):
+    """Returns dict with code, note, detected, stages[]. Stages = list of {name, ok, ms}."""
     detected = [n for n, p in SIGNS if re.search(p, src)]
+    stages = []
+    def stage(name, fn):
+        t0 = time.time()
+        try:
+            r = fn()
+            stages.append({"name": name, "ok": True, "ms": int((time.time() - t0) * 1000)})
+            return r
+        except Exception as e:
+            stages.append({"name": name, "ok": False, "err": str(e)[:200], "ms": int((time.time() - t0) * 1000)})
+            return None
+
     if mode == 0:
         simple = set(detected) <= {'string.char','Escaped strings'} and 'load' not in src
         mode = 4 if simple and detected else 5
-    t, layers, passes = lex(src), 0, 0
+
+    t = stage("lex", lambda: lex(src)) or []
+    layers, passes = 0, 0
     for _ in range(20 if mode >= 3 else 1):
-        before = t
+        before = list(t)
         if mode >= 2:
-            t = decode_encoded_literals(t)
-            t = fold_concat(fold_table_concat(inline_tables(fold_char(fold_bit32(fold_numbers(fold_string_ops(t)))))))
+            t = stage("decode_literals", lambda: decode_encoded_literals(t)) or t
+            t = stage("fold_numbers", lambda: fold_numbers(t)) or t
+            t = stage("fold_string_ops", lambda: fold_string_ops(t)) or t
+            t = stage("fold_char", lambda: fold_char(t)) or t
+            t = stage("fold_bit32", lambda: fold_bit32(t)) or t
+            t = stage("fold_strings", lambda: fold_strings(t)) or t
+            t = stage("fold_table_concat", lambda: fold_table_concat(t)) or t
+            t = stage("fold_concat", lambda: fold_concat(t)) or t
+            t = stage("inline_tables", lambda: inline_tables(t)) or t
         if mode >= 7:
-            t = propagate(fold_calls(t))
-            t = fold_concat(fold_table_concat(fold_strings(fold_char(fold_bit32(fold_numbers(fold_string_ops(t)))))))
-        inner = unwrap(t) if mode >= 3 else None
-        if inner is not None: t, layers = inner, layers + 1
+            t = stage("propagate", lambda: propagate(t)) or t
+            t = stage("fold_calls", lambda: fold_calls(t)) or t
+            t = stage("fold_strings2", lambda: fold_strings(t)) or t
+            t = stage("fold_char2", lambda: fold_char(t)) or t
+            t = stage("fold_bit32_2", lambda: fold_bit32(t)) or t
+            t = stage("fold_numbers2", lambda: fold_numbers(t)) or t
+            t = stage("fold_string_ops2", lambda: fold_string_ops(t)) or t
+        if mode >= 3:
+            inner = stage("unwrap", lambda: unwrap(t))
+            if inner is not None:
+                t, layers = inner, layers + 1
         if mode >= 7:
-            t, opened = expand_loads(t); layers += opened
-        if t != before: passes += 1
+            res = stage("expand_loads", lambda: expand_loads(t))
+            if res: t, opened = res; layers += opened
         if t == before: break
+        passes += 1
+
     strings = list(dict.fromkeys(v for k, v in t if k == 'str'))
-    whiles = sum(v == 'while' for _, v in t)
-    vm = any(n in detected for n in ('Luraph','Moonveil','MoonSec','IronBrew','VM interpreter')) or (whiles and len(src) > 5000 and len(strings) and src.count('[') > 200)
-    code = pretty(simplify(peel(t) if mode >= 7 else t) if mode >= 2 else t)
-    links, clean, extra = [], mode >= 7, []
-    if 4 <= mode < 7:
-        hid = hidden_strings(strings)
-        if hid: extra += ['', '-- Hidden strings:'] + ['-- ' + h for h in hid[:200]]
-        names = [quote(s) for s in strings if readable(s)]
-        if names: extra += ['', '-- Constants:'] + ['-- ' + s[:500] for s in names[:500]]
-    note = f'تم تنفيذ {passes} جولة معالجة، واستخراج {layers} طبقة تحميل مؤكدة.'
-    if vm: note += ' السكربت محمي بـ VM: الناتج تنظيف وثوابت ظاهرة فقط.'
+    code = pretty(simplify(peel(t) if mode >= 7 else t) if mode >= 2 else "\n".join(str(v) for _, v in t))
+    note = f"نفّذ {passes} جولة معالجة، طبقات تحميل مؤكدة: {layers}."
+    extra = []
+    if 4 <= mode < 7 and strings:
+        names = [quote(s) for s in strings if readable(s)][:300]
+        if names: extra += ['', '-- Constants:'] + ['-- ' + s[:400] for s in names]
     if mode >= 5:
-        log = run_sandbox(src)
-        links = INNER.findall(log)
-        layers_found = re.findall(r'--\[\[LAYER\]\]\n(.*?)\n--\[\[END\]\]', log, re.S)
-        if layers_found:
-            def opened(text):
-                tokens = fold_concat(fold_table_concat(fold_strings(fold_char(fold_bit32(fold_numbers(fold_string_ops(lex(text))))))))
-                return pretty(simplify(peel(expand_loads(inline_tables(tokens))[0])))
-            shown = list(dict.fromkeys(opened(x) for x in dict.fromkeys(layers_found[:40])))
-            final = [x for x in shown if not re.search(r'\bload(string)?\s*\(', x)] or shown[-1:]
-            decoded = '\n\n'.join(final[-6:])
-            code = decoded if clean else decoded + '\n\n-- ===== Original =====\n' + code
-            note += f' الـ Sandbox لقط {len(layers_found)} طبقة.'
-        if not clean: extra += ['', '-- ===== Sandbox log =====', log]
-    return {'links': links, 'code': code + '\n' + '\n'.join(extra), 'detected': detected or ['غير معروف'], 'note': note}
+        log = sandbox_run(src)
+        if log and '-- stopped:' not in log[:200]:
+            extra += ['', '-- ===== Sandbox log =====', log[:20000]]
+    return {'code': code + '\n' + '\n'.join(extra), 'note': note,
+            'detected': detected or ['غير معروف'], 'stages': stages}
 
+# ============================================================ AUTH ANALYZER
+AUTH_PATTERNS = {
+    "network": [
+        r'HttpGet\w*\s*\(', r'HttpPost\w*\s*\(', r'performHttpRequest',
+        r'RequestAsync', r'\brequest\s*\(', r'http_request',
+        r'http\.request', r'\bfetch\s*\(', r'\bhttp\.get', r'\bhttp\.post',
+    ],
+    "key": [
+        r'\bkey\b', r'license_?key', r'product_?key', r'\bapi_?key',
+        r'\bkeyValid\b', r'validate_?key', r'check_?key', r'\bAuthKey\b',
+    ],
+    "hwid": [
+        r'\bhwid\b', r'HardwareId', r'GetHwid', r'hardware_?id',
+        r'\bdevice_?id\b', r'\bdeviceId\b', r'\bmachine_?id\b',
+    ],
+    "token": [
+        r'\btoken\b', r'auth_?token', r'\bbearer\b', r'Authorization',
+        r'\bjwt\b', r'\baccess_?token\b', r'\bBearer\b',
+    ],
+    "session": [
+        r'\bsession\b', r'session_?id', r'logged_?in', r'is_?logged',
+        r'\blogin\b', r'user_?session', r'\blogout\b',
+    ],
+    "verify": [
+        r'\bverify\b', r'\bvalidate\b', r'check_?auth', r'check_?license',
+        r'verify_?key', r'verify_?license', r'authenticate', r'\bauth\b',
+    ],
+    "password": [
+        r'\bpassword\b', r'\bpasswd\b', r'\bpwd\b', r'\bsecret\b',
+    ],
+}
+URL_RE = re.compile(r'https?://[^\s"\'<>()]+')
 
-LUA = r"""
+def auth_analyze(src):
+    """Real pattern-based analysis of authentication patterns in Lua/Luau."""
+    report = {
+        "detected_system": [],
+        "findings": {},          # {category: [ {line, match, context} ]}
+        "endpoints": [],
+        "functions": [],
+        "variables": [],
+        "sequence": [],
+        "security_notes": [],
+        "limitations": [],
+    }
+    if not src or len(src) < 20:
+        report["limitations"].append("Script too short or empty.")
+        return report
+
+    # Tokenize once for line-aware scanning
+    lines = src.splitlines()
+    # Build line index: for each line number, record matches
+    def find_in(pattern, flags=re.I):
+        return [(i + 1, m.group(0)) for i, ln in enumerate(lines) for m in re.finditer(pattern, ln, flags)]
+
+    hits_by_cat = {}
+    for cat, pats in AUTH_PATTERNS.items():
+        hits = []
+        for pat in pats:
+            hits.extend(find_in(pat))
+        # dedupe by line+match
+        seen = set()
+        uniq = []
+        for ln, m in hits:
+            k = (ln, m.lower())
+            if k in seen: continue
+            seen.add(k); uniq.append({"line": ln, "match": m})
+        hits_by_cat[cat] = uniq
+        report["findings"][cat] = uniq[:50]
+
+    # Detect systems
+    if hits_by_cat["key"]:     report["detected_system"].append("key/license validation")
+    if hits_by_cat["hwid"]:    report["detected_system"].append("hwid check")
+    if hits_by_cat["token"]:   report["detected_system"].append("token/bearer auth")
+    if hits_by_cat["session"]: report["detected_system"].append("session management")
+    if hits_by_cat["verify"]:  report["detected_system"].append("verify/validate calls")
+    if hits_by_cat["network"]: report["detected_system"].append("remote validation")
+
+    # Extract endpoints
+    endpoints = []
+    seen_urls = set()
+    for ln, url in [(i + 1, m.group(0)) for i, ln in enumerate(lines) for m in URL_RE.finditer(ln)]:
+        if url in seen_urls: continue
+        seen_urls.add(url)
+        # Look for method in the same line or previous line
+        ctx = ""
+        lo = max(0, ln - 2); hi = min(len(lines), ln + 1)
+        ctx = "\n".join(lines[lo:hi])[:300]
+        method = "GET"
+        if re.search(r'HttpPost|POST|post\s*\(', ctx, re.I): method = "POST"
+        endpoints.append({"url": url, "method": method, "line": ln, "context": ctx.strip()})
+    report["endpoints"] = endpoints[:30]
+
+    # Detect auth function definitions
+    func_re = re.compile(
+        r'(?:local\s+)?function\s+([A-Za-z_]\w*)\s*\([^)]*\)', re.I
+    )
+    auth_kw = re.compile(
+        r'(auth|login|verify|valid|check|key|licen|hwid|token|session|password|passwd)',
+        re.I
+    )
+    for i, ln in enumerate(lines):
+        for m in func_re.finditer(ln):
+            name = m.group(1)
+            if auth_kw.search(name):
+                report["functions"].append({
+                    "name": name, "line": i + 1,
+                    "role": _classify_role(name)
+                })
+
+    # Detect auth variable assignments
+    assign_re = re.compile(r'(?:local\s+)?([A-Za-z_]\w*)\s*=\s*(.+)')
+    for i, ln in enumerate(lines):
+        m = assign_re.search(ln)
+        if not m: continue
+        name, value = m.group(1), m.group(2).strip()
+        if auth_kw.search(name):
+            report["variables"].append({
+                "name": name, "line": i + 1,
+                "kind": _classify_role(name),
+                "value_preview": value[:80]
+            })
+
+    # Build plausible sequence: order all auth hits by line
+    all_hits = []
+    for cat, hits in hits_by_cat.items():
+        for h in hits:
+            all_hits.append({"line": h["line"], "cat": cat, "match": h["match"]})
+    all_hits.sort(key=lambda x: x["line"])
+    # dedupe near-identical
+    seq, seen_seq = [], set()
+    for h in all_hits:
+        sig = (h["line"], h["cat"])
+        if sig in seen_seq: continue
+        seen_seq.add(sig)
+        seq.append(f"L{h['line']}: {h['match']}  [{h['cat']}]")
+    report["sequence"] = seq[:40]
+
+    # Security notes (real, derived from findings)
+    notes = []
+    if endpoints:
+        http = [e for e in endpoints if e["url"].lower().startswith("http://")]
+        if http:
+            notes.append(f"HIGH: {len(http)} endpoint(s) use HTTP (no TLS) — traffic is interceptable.")
+        else:
+            notes.append(f"INFO: {len(endpoints)} remote endpoint(s); all appear to use HTTPS.")
+        report["detected_system"].append("remote server dependency")
+        notes.append("MEDIUM: Remote validation depends on availability of external server.")
+    if hits_by_cat["key"]:
+        notes.append("MEDIUM: Key-based validation present — bypassable if key check runs client-side.")
+    if hits_by_cat["hwid"]:
+        notes.append("INFO: HWID checks are inherently bypassable client-side without server binding.")
+    if hits_by_cat["password"]:
+        notes.append("HIGH: Password/secret literals detected — never hardcode secrets in client scripts.")
+    if not endpoints and hits_by_cat["verify"]:
+        notes.append("MEDIUM: Local-only validation — no server handshake observed; trivially patchable.")
+    if not notes:
+        notes.append("No significant auth patterns identified.")
+    report["security_notes"] = notes
+
+    # Limitations
+    if not report["functions"]:
+        report["limitations"].append("No auth-named function definitions found (may be obfuscated).")
+    if any(n in src for n in ("Luraph", "LPH_", "MoonSec", "IronBrew", "Prometheus")):
+        report["limitations"].append("Script appears obfuscated — run through deobfuscator first for deeper analysis.")
+    if len(src) > 100_000:
+        report["limitations"].append("Large input: analysis may miss hits in obfuscated blobs.")
+
+    return report
+
+def _classify_role(name):
+    n = name.lower()
+    if any(x in n for x in ("hwid", "hardware", "device")): return "hwid"
+    if any(x in n for x in ("key", "licen")): return "license_key"
+    if any(x in n for x in ("token", "bearer", "jwt")): return "token"
+    if any(x in n for x in ("session", "login", "logout")): return "session"
+    if any(x in n for x in ("verify", "valid", "check", "auth")): return "verify"
+    if any(x in n for x in ("pass", "secret")): return "credential"
+    return "unknown"
+
+# ============================================================ SANDBOX
+LUA_SANDBOX = r"""
 local src = ...
 local stdout, size, n = io.stdout, 0, 0
-local DUMP = os.getenv("SANDBOX_DUMP") == "1"
 local rawload, rawconcat, sub, fmt, tostr, typ, sel = loadstring, table.concat, string.sub, string.format, tostring, type, select
 local repeats = {}
-local function log(s) if s ~= "end" and s ~= "end)" then repeats[s] = (repeats[s] or 0) + 1; if repeats[s] > 5 then return end end if n < (DUMP and 200000 or 3000) and size < (DUMP and 8000000 or 600000) then n = n + 1; size = size + #s; stdout:write(s, "\n"); stdout:flush() end end
+local function log(s)
+  if s ~= "end" and s ~= "end)" then
+    repeats[s] = (repeats[s] or 0) + 1
+    if repeats[s] > 5 then return end
+  end
+  if n < 3000 and size < 600000 then
+    n = n + 1; size = size + #s
+    stdout:write(s, "\n"); stdout:flush()
+  end
+end
 local function show(v)
   if typ(v) == "string" then return fmt("%q", sub(v, 1, 4000)) end
   if typ(v) == "number" or typ(v) == "boolean" or v == nil then return tostr(v) end
@@ -821,7 +1063,7 @@ env.warn = env.print
 env.loadstring = function(code, name)
   if names[code] then log("loadstring(" .. names[code] .. ")()"); return function() return proxy("loaded") end end
   if typ(code) ~= "string" or sub(code, 1, 1) == "\27" then return nil, "blocked" end
-  log("--[[LAYER]]\n" .. sub(code, 1, 300000) .. "\n--[[END]]")
+  log("--[[LAYER]]\n" .. sub(code, 1, 200000) .. "\n--[[END]]")
   local f, e = rawload(code, name); if f then setfenv(f, env) end; return f, e
 end
 env.load = env.loadstring
@@ -844,7 +1086,7 @@ env.Vector2 = {new = function(x, y) return {X = x or 0, Y = y or 0} end}
 env.Ray = {new = function(...) return proxy("Ray") end}
 local function wait()
   waits = waits + 1
-  if waits > (DUMP and 2000000 or 500) or os.clock() - t0 > budget then error("time budget exceeded", 0) end
+  if waits > 500 or os.clock() - t0 > budget then error("time budget exceeded", 0) end
   return 0.03
 end
 local function run(f, ...) if typ(f) == "function" then local ok, e = pcall(f, ...); if not ok then log("-- task error: " .. tostr(e)) end end end
@@ -879,18 +1121,6 @@ env.typeof = function(v) return names[v] and "Instance" or typ(v) end
 env.pairs = function(t) if names[t] then return nothing, t, nil end return pairs(t) end
 env.ipairs = function(t) if names[t] then return nothing, t, 0 end return ipairs(t) end
 env.tostring = function(v) if names[v] then return names[v] end return tostr(v) end
-if DUMP then
-  local seen, count = {}, 0
-  local function keep(s)
-    if typ(s) == "string" and #s >= 4 and #s <= 20000 and count < 20000 and not seen[s] then
-      seen[s] = true; count = count + 1; log("--[[STR]] " .. fmt("%q", s):gsub("\\\n", "\\n"))
-    end
-    return s
-  end
-  local char, concat = env.string.char, env.table.concat
-  env.string.char = function(...) return keep(char(...)) end
-  env.table.concat = function(...) return keep(concat(...)) end
-end
 local BLOCKED = {io = true, require = true, package = true, dofile = true, loadfile = true}
 setmetatable(env, {__index = function(_, k)
   if BLOCKED[k] then return nil end
@@ -905,940 +1135,865 @@ if not ok then log("-- stopped: " .. tostr(err)) end
 return ""
 """
 
+_SANDBOX_SLOTS = threading.BoundedSemaphore(2)
+
+def sandbox_run(src, timeout=None):
+    timeout = timeout or int(os.environ.get("SANDBOX_TIMEOUT", "20"))
+    if not _SANDBOX_SLOTS.acquire(timeout=10):
+        return "-- busy: sandbox slots full"
+    try:
+        env = dict(os.environ, SANDBOX_TIMEOUT=str(timeout))
+        try:
+            r = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "--sandbox"],
+                input=src.encode("utf-8", "replace"),
+                capture_output=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as e:
+            return (e.stdout or b"").decode("utf-8", "replace") + "\n-- timeout"
+        if r.returncode:
+            err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+            return "-- sandbox failed: " + (err[-1][:200] if err else "no output")
+        return r.stdout.decode("utf-8", "replace")
+    finally:
+        _SANDBOX_SLOTS.release()
 
 def sandbox_child():
-    code = sys.stdin.buffer.read().decode('latin-1')
+    """Child process entry: reads lua source from stdin, runs in lupa, writes log."""
+    code = sys.stdin.buffer.read().decode("latin-1")
     try:
-        if code.startswith('--luajit\n'):
-            from lupa.luajit21 import LuaRuntime
-        else:
-            from lupa.lua51 import LuaRuntime
-    except ImportError as e:
-        sys.stdout.write('-- sandbox engine unavailable: ' + str(e) + '\n'); sys.exit(0)
+        from lupa.lua51 import LuaRuntime
+    except ImportError:
+        sys.stdout.write("-- sandbox engine unavailable (lupa not installed)\n")
+        return
     try:
         import resource
-        resource.setrlimit(resource.RLIMIT_AS, (600 * 1024 * 1024,) * 2)
-    except (ImportError, ValueError, OSError): pass
-    if code.removeprefix('--luajit\n').lstrip('\ufeff').startswith('\x1b'):
-        sys.stdout.write('-- bytecode is blocked\n'); return
-    lua = LuaRuntime(encoding='latin-1', register_eval=False, register_builtins=False, unpack_returned_tuples=True)
-    sys.stdout.buffer.write(str(lua.execute(LUA, code)).encode('latin-1', 'replace'))
-
-
-def lua_quote(s):
-    return '"' + ''.join(c if 32 <= ord(c) < 127 and c not in '"\\' else '\\%03d' % ord(c) for c in s) + '"'
-
-
-def skip_group(t, i):
-    depth = 0
-    while i < len(t):
-        if t[i][0] != 'str':
-            v = t[i][1]
-            if v in ('(','{','[','<'): depth += 1
-            elif v in (')','}',']','>'): depth -= 1
-            elif v == '>>': depth -= 2
-            if depth <= 0: return i + 1
-        i += 1
-    return i
-
-
-def skip_type(t, i):
-    def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
-    if v(i) in ('|','&'): i += 1
-    while i < len(t):
-        if v(i) == '(':
-            i = skip_group(t, i)
-            if v(i) == '->': i = skip_type(t, i + 1)
-        elif v(i) in ('{','<'): i = skip_group(t, i)
-        elif v(i) == 'typeof': i = skip_group(t, i + 1)
-        else:
-            i += 1
-            while v(i) == '.': i += 2
-            if v(i) == '<': i = skip_group(t, i)
-        while v(i) == '?': i += 1
-        if v(i) not in ('|','&'): break
-        i += 1
-    return i
-
-
-def strip_types(t):
-    def v(k): return t[k][1] if 0 <= k < len(t) and t[k][0] != 'str' else None
-    out, i, params, decl, want = [], 0, 0, False, False
-    while i < len(t):
-        x = v(i)
-        if x == 'type' and i+2 < len(t) and t[i+1][0] == 'name' and v(i+2) in ('=','<') and v(i-1) not in ('.',':','local'):
-            j = i + 2
-            if v(j) == '<': j = skip_group(t, j)
-            if v(j) == '=':
-                if out and out[-1][1] == 'export': out.pop()
-                i = skip_type(t, j + 1); continue
-        if x == '::': i = skip_type(t, i + 1); continue
-        if x == 'function': want = True
-        elif want and x == '<': i = skip_group(t, i); continue
-        elif want and x == '(': want, params = False, 1
-        elif params:
-            if x == '(': params += 1
-            elif x == ')':
-                params -= 1
-                if not params and v(i+1) == ':': out.append(t[i]); i = skip_type(t, i + 2); continue
-            elif x == ':' and params == 1: i = skip_type(t, i + 1); continue
-        if x in ('local','for') and v(i+1) != 'function': decl = True
-        elif decl:
-            if x == ':': i = skip_type(t, i + 1); continue
-            if x != ',' and not (t[i][0] == 'name' and x not in KEYWORDS): decl = False
-        out.append(t[i]); i += 1
-    return out
-
-
-def interpolate(t):
-    out = []
-    for k, val in t:
-        if k != 'raw': out.append((k, val)); continue
-        parts, text, expr, depth = [], '', '', 0
-        for c in val[1:-1]:
-            if c == '{':
-                if not depth: parts.append([('str', unescape(text))]); text = ''
-                else: expr += c
-                depth += 1
-            elif c == '}' and depth:
-                depth -= 1
-                if not depth: parts.append([('name','tostring'), ('sym','('), *interpolate(lex(expr)), ('sym',')')]); expr = ''
-                else: expr += c
-            elif depth: expr += c
-            else: text += c
-        parts.append([('str', unescape(text))])
-        out.append(('sym','('))
-        for n, part in enumerate(parts):
-            if n: out.append(('sym','..'))
-            out += part
-        out.append(('sym',')'))
-    return out
-
-
-def rewrite_continue(t):
-    stack, inserts, pending, n = [], {}, False, 0
-    out = list(t)
-    for i, (k, v) in enumerate(t):
-        if k != 'name': continue
-        prev = t[i-1][1] if i else None
-        nxt = t[i+1][1] if i + 1 < len(t) else None
-        if v in ('for','while'): pending = True
-        elif v == 'do': stack.append(['loop' if pending else 'do', i, None]); pending = False
-        elif v in ('function','repeat'): stack.append([v, i, None])
-        elif v == 'if' and prev not in ('=','(',',','return','{','..','and','or'): stack.append(['if', i, None])
-        elif v == 'continue' and nxt in (None,';','end','else','elseif','until'):
-            loop = next((f for f in reversed(stack) if f[0] in ('loop','repeat')), None)
-            if loop:
-                if not loop[2]: n += 1; loop[2] = f'__c{n}'
-                out[i] = ('name', 'goto ' + loop[2])
-        elif v in ('end','until') and stack:
-            kind, start, label = stack.pop()
-            if label:
-                mark = [('sym','::'), ('name', label), ('sym','::')]
-                if kind == 'loop': inserts.setdefault(start + 1, []).append(('name','do')); mark.insert(0, ('name','end'))
-                inserts.setdefault(i, []).extend(mark)
-    final = []
-    for i, x in enumerate(out): final += inserts.get(i, []) + [x]
-    return final, n > 0
-
-
-BINOPS = {'+','-','*','/','//','%','^','..','==','~=','<','>','<=','>=','and','or'}
-
-
-def skip_expr(t, i):
-    def v(k): return t[k][1] if k < len(t) and t[k][0] != 'str' else None
-    while i < len(t):
-        while v(i) in ('-','not','#'): i += 1
-        if i >= len(t): break
-        if v(i) in ('(','{'): i = skip_group(t, i)
-        elif v(i) == 'function':
-            depth = 0
-            while i < len(t):
-                if v(i) in ('function','if','do'): depth += 1
-                elif v(i) == 'end':
-                    depth -= 1
-                    if not depth: break
-                i += 1
-            i += 1
-        else: i += 1
-        while i < len(t):
-            if v(i) in ('.',':'): i += 2
-            elif v(i) in ('(','[','{'): i = skip_group(t, i)
-            elif t[i][0] == 'str': i += 1
-            else: break
-        if v(i) not in BINOPS: break
-        i += 1
-    return i
-
-
-def if_expressions(t):
-    before = BINOPS | {'=','(',',','return','{','[','not'}
-    sym, word = lambda x: ('sym', x), lambda x: ('name', x)
-    for i in range(len(t) - 1, 0, -1):
-        if i >= len(t) or t[i] != ('name','if') or t[i-1][0] == 'str' or t[i-1][1] not in before: continue
-        out, j, ok = [sym('('), word('function'), sym('('), sym(')'), word('if')], i + 1, True
-        while ok:
-            k = skip_expr(t, j); ok = k < len(t) and t[k][1] == 'then'
-            if not ok: break
-            m = skip_expr(t, k + 1); ok = m < len(t) and t[m][1] in ('elseif','else')
-            if not ok: break
-            out += t[j:k] + [word('then'), word('return')] + t[k+1:m]
-            if t[m][1] == 'elseif': out.append(word('elseif')); j = m + 1; continue
-            end = skip_expr(t, m + 1)
-            out += [word('else'), word('return')] + t[m+1:end] + [word('end'), word('end'), sym(')'), sym('('), sym(')')]
-            t = t[:i] + out + t[end:]; break
-    return t
-
-
-def luau_to_lua(src):
-    ops = {'+=','-=','*=','/=','%=','^=','..='}
-    t = lex(src.encode('utf-8', 'replace').decode('latin-1'))
-    original = list(t)
-    t = if_expressions(interpolate(strip_types(t)))
-    t, jumps = rewrite_continue(t)
-    if t == original and not any(k == 'sym' and v in ops for k, v in t): return src
-    binary = ARITH | {'..','==','~=','<=','>=','<','>','and','or','.',':','(','[','{'}
-    def operand_end(x): return x[0] in ('num','str') or x[1] in (')',']','}','end','true','false','nil') or x[0] == 'name' and x[1] not in KEYWORDS
-    i = 0
-    while i < len(t):
-        k, v = t[i]
-        if k == 'sym' and v in ops and i and t[i-1][0] == 'name':
-            a = i - 1
-            while a >= 2 and t[a-1][1] == '.' and t[a-2][0] == 'name': a -= 2
-            j, depth = i + 1, 0
-            while j < len(t):
-                x = t[j]
-                if depth == 0 and j > i + 1 and operand_end(t[j-1]) and x[0] != 'str' and x[1] not in binary: break
-                if x[0] != 'str':
-                    if x[1] in ('(','[','{'): depth += 1
-                    elif x[1] in (')',']','}'): depth -= 1
-                j += 1
-            rhs = t[i+1:j]
-            if not (a and t[a-1][1] in ('.',':')) and ('name','function') not in rhs:
-                t[i:j] = [('sym','='), *t[a:i], ('sym', v[:-1]), ('sym','('), *rhs, ('sym',')')]
-        i += 1
-    code = ' '.join(lua_quote(v) if k == 'str' else v for k, v in t)
-    return '--luajit\n' + code if jumps else code
-
-
-def run_sandbox(src):
-    if not SLOTS.acquire(timeout=10): return '-- السيرفر مشغول، جرب بعد شوي'
-    try: return _run_sandbox(src)
-    finally: SLOTS.release()
-
-
-def _run_sandbox(src):
-    timeout = int(os.environ.get('SANDBOX_TIMEOUT', '20'))
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), SANDBOX_TIMEOUT=str(timeout))
+        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024,) * 2)
+    except Exception:
+        pass
+    if code.lstrip().startswith("\x1b"):
+        sys.stdout.write("-- bytecode blocked\n")
+        return
+    lua = LuaRuntime(encoding="latin-1", register_eval=False, register_builtins=False,
+                     unpack_returned_tuples=True)
     try:
-        r = subprocess.run([sys.executable, os.path.abspath(__file__), '--sandbox'], input=luau_to_lua(src).encode('utf-8'), capture_output=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired as e:
-        return (e.stdout or b'').decode('utf-8', 'replace') + '\n-- انتهى الوقت، دي النتيجة لحد ما وقف'
-    if r.returncode:
-        stderr = r.stderr.decode('utf-8', 'replace').strip().splitlines()
-        return '-- المحرك فشل: ' + (stderr[-1][:300] if stderr else 'بدون رسالة')
-    return r.stdout.decode('utf-8', 'replace')
-
-
-def sandbox_run_verbose(code, timeout=180, dump_mode=True, job=None):
-    if not SLOTS.acquire(timeout=30):
-        return {'log': '', 'layers': [], 'strings': [], 'built': [], 'behaviour': '', 'error': 'busy'}
-    try:
-        with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout:
-            fin.write(luau_to_lua(code).encode('utf-8')); fin.seek(0)
-            env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), SANDBOX_TIMEOUT=str(timeout), SANDBOX_DUMP='1' if dump_mode else '0')
-            proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--sandbox'], stdin=fin, stdout=fout, stderr=subprocess.DEVNULL, env=env)
-            start = time.time(); killed = None
-            while proc.poll() is None:
-                if job and job.get('stop'): killed = 'stopped'; proc.kill(); proc.wait(); break
-                if time.time() - start > timeout: killed = 'timeout'; proc.kill(); proc.wait(); break
-                time.sleep(0.3)
-            fout.seek(0); log = fout.read(8_000_000).decode('utf-8', 'replace')
-        result = {'log': log, 'layers': [], 'strings': [], 'built': [], 'behaviour': '', 'error': killed}
-        if killed is None and proc.returncode: result['error'] = f'rc={proc.returncode}'
-        result['layers'] = list(dict.fromkeys(re.findall(r'--\[\[LAYER\]\]\n(.*?)\n--\[\[END\]\]', log, re.S)))
-        result['strings'] = re.findall(r'^--\[\[STR\]\] (.*)$', log, re.M)
-        result['built'] = list(dict.fromkeys(re.findall(r'--\[\[BUILT\]\]\n(.*?)(?=\n--\[\[|\Z)', log, re.S)))
-        result['behaviour'] = re.sub(r'--\[\[(?:LAYER|STR|BUILT)\]\].*?(?:--\[\[END\]\]|\n|$)', '', log, flags=re.S | re.M).strip()
-        return result
-    finally: SLOTS.release()
-
-
-def public_only(base):
-    class Conn(base):
-        def connect(self):
-            super().connect()
-            ip = ipaddress.ip_address(self.sock.getpeername()[0])
-            if not ip.is_global: self.close(); raise ValueError('private address')
-    return Conn
-
-
-def raw_link(url):
-    url = re.sub(r'^https?://github\.com/([^/]+/[^/]+)/blob/', r'https://raw.githubusercontent.com/\1/', url)
-    return re.sub(r'^https?://pastebin\.com/(?!raw/)(\w{8})$', r'https://pastebin.com/raw/\1', url)
-
-
-INNER = re.compile(r"""(?:HttpGet(?:Async)?|performHttpRequest|loadstring|load|(?:RequestAsync|request|http_request)\s*\(\s*\{[^}]*?Url\s*=)\s*\(?[^"'(){}]*["'](https?://[^"'\s]+)["']""")
-LINK = re.compile(r"""^\s*(?:loadstring\s*\(\s*game\s*:\s*HttpGet(?:Async)?\s*\(\s*)?["']?(https?://[^\s"')]+)["']?(?:\s*(?:,\s*true)?\s*\)\s*\)\s*\(\s*\))?\s*;?\s*$""")
-
-
-def why(e):
-    if isinstance(e, TimeoutError): return 'السيرفر ما ردش في الوقت'
-    if isinstance(e, ValueError): return str(e)
-    return type(e).__name__
-
-
-def follow_links(result, mode, seen=None, depth=0):
-    seen = set() if seen is None else seen
-    deep = mode >= 6
-    for url in dict.fromkeys(INNER.findall(result['code']) + result.get('links', [])):
-        if url in seen or len(seen) >= (8 if deep else 4) or sum(urllib.parse.urlsplit(u).netloc == urllib.parse.urlsplit(url).netloc for u in seen) >= 2: continue
-        seen.add(url)
-        try:
-            inner = deobfuscate(fetch(url), mode if deep and len(seen) == 1 else 4)
-            if deep and depth < 2: inner = follow_links(inner, mode, seen, depth + 1)
-            result['code'] += f'\n\n-- ===== From link: {url} =====\n' + inner['code']
-        except Exception as e:
-            result['code'] += f'\n\n-- ===== Link failed: {url} ({why(e)}) ====='
-    return result
-
-
-def fetch(url):
-    url = raw_link(url)
-    for _ in range(4):
-        u = urllib.parse.urlsplit(url)
-        if u.scheme not in ('http','https') or not u.hostname or u.port not in (None, 80, 443): raise ValueError('bad url')
-        cls = http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection
-        c = public_only(cls)(u.hostname, u.port, timeout=5)
-        try:
-            path = urllib.parse.quote(u.path or '/', safe="/%:@!$&'()*+,;=-._~")
-            c.request('GET', path + ('?' + u.query if u.query else ''), headers={'User-Agent': 'Roblox/WinInet'})
-            r = c.getresponse()
-            if r.status in (301,302,303,307,308): url = urllib.parse.urljoin(url, r.headers.get('Location', '')); continue
-            if r.status != 200: raise ValueError(f'HTTP {r.status}')
-            data = r.read(3_000_001)
-            if len(data) > 3_000_000: raise ValueError('الملف أكبر من 3MB')
-            if data.startswith(b'\x1bLua'): return '-- bytecode payload, cannot decode statically'
-            return data.decode('utf-8', 'replace')
-        finally: c.close()
-    raise ValueError('redirects')
-
-
-def parse_bytecode(data):
-    parts = []
-    if data.startswith(b'\x1bLJ'):
-        ver = data[3] if len(data) > 3 else 0
-        flags = data[4] if len(data) > 4 else 0
-        parts.append(f'-- Bytecode: LuaJIT v{ver}, flags=0x{flags:02x}')
-        parts.append(f'-- Size: {len(data)} bytes')
-    elif data.startswith(b'\x1bLua'):
-        ver = data[4] if len(data) > 4 else 0
-        vm = {0x51:'Lua 5.1', 0x52:'Lua 5.2/Luau', 0x53:'Lua 5.3', 0x54:'Lua 5.4'}
-        parts.append(f'-- Bytecode: {vm.get(ver, f"Lua 0x{ver:02x}")}')
-    else:
-        parts.append('-- Binary data (not standard bytecode)')
-    strings = extract_strings_aggressive(data, min_len=6, max_out=1000)
-    if strings:
-        parts.append('-- ===== Extracted from bytecode =====')
-        for s in strings: parts.append(f'-- {s[:300]}')
-    return '\n'.join(parts)
-
-
-def _bytes_from_text(text):
-    try: return text.encode('latin-1')
-    except UnicodeEncodeError: return text.encode('utf-8', 'replace')
-
-
-def extract_strings_aggressive(data, min_len=5, max_out=1000):
-    if len(data) > 5_000_000: data = data[:5_000_000]
-    found, seen = [], set()
-    def add(s, prefix=''):
-        if len(found) >= max_out or not s or len(s) < min_len: return
-        key = prefix + s[:100]
-        if key in seen: return
-        seen.add(key); found.append(prefix + s[:500])
-    for m in re.finditer(rb'[\x20-\x7e\n\r\t]{' + str(min_len).encode() + rb',500}', data):
-        add(m.group().decode('latin-1'))
-        if len(found) >= max_out: break
-    if len(found) < max_out:
-        try:
-            text = data.decode('utf-8', 'ignore')
-            for m in re.finditer(r'[\x20-\x7e\u0600-\u06FF\n\r\t]{' + str(min_len) + r',500}', text):
-                add(m.group())
-                if len(found) >= max_out: break
-        except Exception: pass
-    if len(found) < max_out:
-        for s in list(found)[:200]:
-            if len(found) >= max_out: break
-            if len(s) >= 12 and len(s) % 4 == 0 and re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', s):
-                try: add(base64.b64decode(s, validate=True).decode('latin-1'), 'base64: ')
-                except Exception: pass
-    if len(found) < max_out and len(data) <= 200_000:
-        keywords = ('function','local','loadstring','http','game','GetService','print','return')
-        t0 = time.time()
-        for key in [0xAA,0x55,0xFF,0x42,0x13,0x37,0x7F,0x80] + list(range(1, 33)):
-            if time.time() - t0 > 10 or len(found) >= max_out: break
-            decoded = bytes(b ^ key for b in data)
-            for m in re.finditer(rb'[\x20-\x7e]{8,200}', decoded):
-                s = m.group().decode('latin-1')
-                if any(kw in s for kw in keywords): add(s, f'XOR-{key:02x}: '); break
-    if len(found) < max_out:
-        for s in list(found)[:200]:
-            if len(found) >= max_out: break
-            if len(s) >= 8 and not s.startswith(('XOR','base64','reversed','rot13','hex')): add(s[::-1], 'reversed: ')
-    if len(found) < max_out:
-        for s in list(found)[:200]:
-            if len(found) >= max_out: break
-            if len(s) >= 8 and not s.startswith(('XOR','base64','reversed','rot13','hex')):
-                r = codecs.encode(s, 'rot13')
-                if r != s: add(r, 'rot13: ')
-    if len(found) < max_out:
-        for m in re.finditer(r'\b[0-9a-fA-F]{20,}\b', data.decode('latin-1', 'ignore')):
-            if len(found) >= max_out: break
-            try:
-                decoded = bytes.fromhex(m.group()).decode('latin-1')
-                if readable(decoded): add(decoded, 'hex: ')
-            except Exception: pass
-    return found[:max_out]
-
-
-class JobCancelled(Exception): pass
-
-
-def aggressive_dump(code, job=None):
-    original = code
-    detected = [n for n, p in SIGNS if re.search(p, code)] or ['غير معروف']
-    report, sections = [], []
-    best, best_score = None, -1
-    def prog(stage, size=None):
-        if job is not None:
-            job['stage'] = stage
-            if size: job['size'] = size
-            if job.get('stop'): raise JobCancelled()
-    def score(text):
-        if not text: return -1
-        if re.search(r'^--\s*(?:sandbox engine|المحرك فشل|السيرفر مشغول|انتهى الوقت|syntax error|DUMP FAILED)', text): return -1
-        kw = len(re.findall(r'\b(function|local|return|if|then|end|for|while|print|game|GetService|loadstring)\b', text))
-        loads = len(re.findall(r'\bload(string)?\s*\(', text))
-        return kw * 10 - loads * 5
-    def consider(label, text):
-        nonlocal best, best_score
-        if not text: return
-        s = score(text)
-        sections.append(f'-- ===== {label} =====\n{text[:500000]}')
-        report.append(f'{label}: score={s}, len={len(text)}')
-        if s > 0 and s > best_score: best_score, best = s, text
-    prog('تحليل ثابت', len(code))
-    for mode in (7, 5, 4, 2):
-        if job and job.get('stop'): raise JobCancelled()
-        try:
-            r = deobfuscate(code, mode)
-            consider(f'STATIC mode={mode}', r['code'])
-            if detected == ['غير معروف']: detected = r.get('detected', detected)
-        except Exception as e: report.append(f'static mode={mode} failed: {e}')
-    prog('Sandbox 180s', len(code))
-    try:
-        sb = sandbox_run_verbose(code, timeout=180, dump_mode=True, job=job)
-        if job and job.get('stop'): raise JobCancelled()
-        if sb['log']:
-            sections.append('-- ===== SANDBOX LOG =====\n' + sb['log'][:500000])
-            report.append(f'sandbox: {len(sb["log"])}B, layers={len(sb["layers"])}, strings={len(sb["strings"])}')
-        for n, layer in enumerate(sb['layers'][-20:], 1):
-            try: consider(f'SANDBOX LAYER {n}', pretty(simplify(lex(layer))))
-            except Exception as e: report.append(f'layer {n} failed: {e}'); consider(f'SANDBOX LAYER {n} (raw)', layer[:100000])
-        if sb['behaviour']: sections.append('-- ===== BEHAVIOUR =====\n' + sb['behaviour'][:300000])
-        if sb['strings']:
-            block = '\n'.join(f'-- {s[:300]}' for s in sb['strings'][:1000])
-            sections.append('-- ===== RUNTIME STRINGS =====\n' + block)
-            report.append(f'runtime strings: {len(sb["strings"])}')
-        if sb['error']: report.append(f'sandbox error: {sb["error"]}')
-        prog('Sandbox أعمق', len(code))
-        for n, layer in enumerate(sb['layers'][-3:], 1):
-            if job and job.get('stop'): raise JobCancelled()
-            if 80 <= len(layer) < 80_000:
-                try:
-                    deeper = sandbox_run_verbose(layer, timeout=60, dump_mode=True, job=job)
-                    if deeper['log']:
-                        sections.append(f'-- ===== DEEPER {n} =====\n' + deeper['log'][:300000])
-                        for m, d in enumerate(deeper['layers'][-5:], 1):
-                            try: consider(f'SANDBOX LAYER {n}.{m}', pretty(simplify(lex(d))))
-                            except Exception: pass
-                except Exception as e: report.append(f'deeper {n}: {e}')
-    except JobCancelled: raise
-    except Exception as e: report.append(f'sandbox: {e}')
-    prog('Bytecode', len(code))
-    try:
-        raw = _bytes_from_text(code)
-        if raw.startswith(b'\x1b') or b'\x1bLua' in raw[:200] or b'\x1bLJ' in raw[:200]:
-            sections.append('-- ===== BYTECODE =====\n' + parse_bytecode(raw))
-            report.append('bytecode detected')
-    except Exception as e: report.append(f'bytecode: {e}')
-    prog('استخراج نصوص', len(code))
-    try:
-        strings = extract_strings_aggressive(_bytes_from_text(code), min_len=6, max_out=1000)
-        if strings:
-            sections.append('-- ===== EXTRACTED STRINGS =====\n' + '\n'.join(f'-- {s[:300]}' for s in strings))
-            report.append(f'extracted {len(strings)} strings')
-    except Exception as e: report.append(f'strings: {e}')
-    prog('تتبع روابط', len(code))
-    try:
-        prelim = {'code': best or '', 'links': []}
-        followed = follow_links_aggressive(prelim, max_depth=3)
-        if followed['code'] and followed['code'] != (best or ''): consider('LINKS FOLLOWED', followed['code'])
-    except Exception as e: report.append(f'links: {e}')
-    if best and best_score > 0:
-        final, note = best, f'✅ فك التشفير نجح (score={best_score})'
-    else:
-        final, note = original, '⚠️ ما قدرتش أفك التشفير — ده السورس الأصلي مع تقرير كامل'
-    analysis = ('\n\n-- ============ AGGRESSIVE DUMP REPORT v2.1 ============\n'
-                '-- ' + '\n-- '.join(report[:50]) + '\n\n' + '\n\n'.join(sections[:25]))
-    output = (f'-- ============ MARAWAN AGGRESSIVE DUMP v2.1 ============\n'
-              f'-- Detected: {", ".join(detected)}\n-- Status: {note}\n\n'
-              f'-- ============ BEST RESULT ============\n{final}\n{analysis}\n')
-    prog('انتهى', len(output))
-    return {'code': output, 'note': note, 'detected': detected}
-
-
-def follow_links_aggressive(result, depth=0, max_depth=3, seen=None):
-    if seen is None: seen = set()
-    if depth >= max_depth: return result
-    urls = list(dict.fromkeys(INNER.findall(result.get('code', '')) + result.get('links', [])))[:10]
-    for url in urls:
-        if url in seen: continue
-        seen.add(url)
-        try:
-            inner = deobfuscate(fetch(url), 7)
-            result['code'] = result.get('code', '') + f'\n\n-- ===== LINK: {url} =====\n' + inner['code']
-            sub = {'code': inner['code'], 'links': inner.get('links', [])}
-            follow_links_aggressive(sub, depth + 1, max_depth, seen)
-            if sub['code'] != inner['code']: result['code'] += sub['code'][len(inner['code']):]
-        except Exception as e:
-            result['code'] = result.get('code', '') + f'\n\n-- ===== LINK FAILED: {url} ({why(e)}) ====='
-    return result
-
-
-def dump_worker(job, code):
-    try:
-        job['size'] = len(code); job['stage'] = 'بدء'
-        db_job_save(job)
-        result = aggressive_dump(code, job)
-        job['code'] = result['code']; job['note'] = result['note']
-    except JobCancelled:
-        job['code'] = '-- ⏹️ تم الإيقاف بناءً على طلبك\n-- ===== ORIGINAL =====\n\n' + code
-        job['note'] = 'تم الإيقاف بناءً على طلبك'
+        out = lua.execute(LUA_SANDBOX, code)
+        sys.stdout.buffer.write(str(out).encode("latin-1", "replace"))
     except Exception as e:
-        job['code'] = f'-- DUMP FAILED: {why(e)}\n-- ===== ORIGINAL =====\n\n' + code
-        job['note'] = f'فشل الـ dump: {why(e)} — رجعتلك السورس الأصلي'
-    finally:
-        job['done'] = True; job['stage'] = 'انتهى'
-        db_job_save(job)
+        sys.stdout.write(f"-- sandbox error: {e}\n")
 
+# ============================================================ JOBS
+_jobs_lock = threading.RLock()
+MAX_JOBS = 5
 
-_deobfuscate = deobfuscate
+def create_job(user_id, kind, ip):
+    jid = secrets.token_urlsafe(16)
+    with db() as c:
+        c.execute("""INSERT INTO jobs(id,user_id,kind,start,ip) VALUES(?,?,?,?,?)""",
+                  (jid, user_id, kind, now(), ip))
+    return jid
 
+def get_job(jid):
+    with db() as c:
+        r = c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    return dict(r) if r else None
 
-def deobfuscate(src, mode):
-    key = hashlib.sha256(f'{src}:{mode}'.encode('utf-8', 'replace')).hexdigest()
-    cached = db_cache_get(key)
-    if cached: return cached
-    if len(src) > 500_000:
-        detected = [n for n, p in SIGNS if re.search(p, src)] or ['غير معروف']
-        return {'links': [], 'code': src, 'detected': detected, 'note': 'السكربت كبير جداً للمعالجة التلقائية.'}
-    result = _deobfuscate(src, mode)
-    try: db_cache_set(key, result)
-    except Exception: pass
-    return result
+def update_job(jid, **kw):
+    if not kw: return
+    cols = ", ".join(f"{k}=?" for k in kw)
+    with db() as c:
+        c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*kw.values(), jid))
 
+def run_deobf_job(jid, code, mode):
+    try:
+        update_job(jid, stage="بدء المعالجة", size=len(code))
+        result = deobfuscate(code, mode)
+        update_job(jid, stage="انتهى", code=result["code"], note=result["note"],
+                   meta=json.dumps({"detected": result["detected"], "stages": result["stages"]}),
+                   done=1)
+    except Exception as e:
+        update_job(jid, stage="خطأ", code=code, note=f"فشل: {e}", done=1)
 
-PAGE = '''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<title>MARAWAN DEOBF v2.1</title><style>
-:root{color-scheme:dark;--bg:#1b1035;--box:#120a26;--line:#4b3a7a;--ink:#f4f0ff;--dim:#b3a6d9;--hi:#7cf5d0;--go:#ff5d8f;--warn:#ffb347}
-*{box-sizing:border-box}
-html,body{background:#1b1035 !important;color:#f4f0ff !important}
-body{margin:auto;max-width:1400px;padding:14px;font:16px/1.6 Tahoma,sans-serif}
-h1{direction:ltr;text-align:center;font:900 clamp(26px,7vw,48px)/1.1 "Arial Black",sans-serif;color:var(--hi);text-shadow:4px 4px 0 var(--go);margin:12px 0 4px}
-.sub{text-align:center;color:var(--dim);margin:0 0 18px;font-size:14px}
-main{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}@media(min-width:1000px){main{grid-template-columns:repeat(2,minmax(0,1fr))}}
-h2{font-size:16px;margin:0 0 6px;display:flex;justify-content:space-between;gap:8px;align-items:center}
-small{color:var(--dim);font-weight:normal}
-select,button{width:100%;margin:6px 0;padding:10px;border:2px solid #4b3a7a;border-radius:10px;background:#120a26 !important;color:#f4f0ff !important;font:inherit;-webkit-appearance:none;appearance:none}
-textarea{
-  width:100%;height:46vh;min-height:260px;margin:6px 0;
-  direction:ltr;text-align:left;
-  font:12.5px/1.45 Consolas,Menlo,monospace;
-  resize:vertical;white-space:pre;tab-size:4;
-  background:#120a26 !important;
-  background-color:#120a26 !important;
-  color:#f4f0ff !important;
-  -webkit-text-fill-color:#f4f0ff !important;
-  -webkit-appearance:none !important;
-  appearance:none !important;
-  caret-color:#f4f0ff;
-  padding:10px;
-  border:2px solid #4b3a7a;
-  border-radius:10px;
-  box-sizing:border-box;
-  -webkit-user-select:text;user-select:text;
-  opacity:1 !important;
-}
-textarea::placeholder{color:#6d5f99 !important;-webkit-text-fill-color:#6d5f99 !important;opacity:1}
-textarea:focus{outline:none;border-color:#7cf5d0}
-textarea.drop{border-color:#7cf5d0;border-style:dashed}
-button{cursor:pointer;font-weight:bold}
-#go{background:#ff5d8f !important;border-color:#ff5d8f !important;color:#1b1035 !important;font-size:18px}
-button:disabled{opacity:.45;cursor:default}
-.row{display:flex;gap:8px}.row>*{flex:1}
-#s{min-height:1.5em;color:var(--hi);margin:6px 0;font-size:14px}#s.bad{color:var(--go)}
-#tags span{display:inline-block;border:1px solid var(--hi);border-radius:20px;padding:0 10px;margin:2px;direction:ltr;font-size:12px}
-#ask{border:2px dashed #ff5d8f;border-radius:10px;padding:12px;margin-top:10px}
-#progress{font-size:13px;color:#b3a6d9;margin:6px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-#stage{font-weight:bold;color:#ffb347;background:rgba(255,179,71,.12);padding:2px 8px;border-radius:6px}
-#diff-btn{background:#ffb347 !important;border-color:#ffb347 !important;color:#1b1035 !important}
-#bigwarn{background:rgba(255,93,143,.15);border:2px solid #ff5d8f;border-radius:10px;padding:10px;margin:6px 0;font-size:13px;color:#ff5d8f}
-</style></head><body>
-<h1>MARAWAN DEOBF</h1><p class="sub">فك تشفير سكربتات Lua و Luau — v2.1 PRO</p>
-<main><section>
-<h2><span>السكربت</span><small id="count">0 / 800,000</small></h2>
-<div id="bigwarn" hidden></div>
-<textarea id="i" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="الصق الكود أو رابط raw أو loadstring، أو اسحب الملف هنا"></textarea>
-<div class="row"><button id="pick">رفع ملف</button><button id="clear">مسح الكل</button></div>
-<input type="file" id="f" accept=".lua,.luau,.txt" hidden>
-<label for="mode">طريقة الفك</label>
-<select id="mode">
-<option value="7">كامل ونظيف (الأفضل)</option>
-<option value="0">تلقائي</option>
-<option value="5">تشغيل معزول مع السجل</option>
-<option value="4">تحليل بدون تشغيل</option>
-<option value="2">تنظيف سريع</option>
-</select>
-<button id="go">فك التشفير</button>
-<div id="ask" hidden>
-<p>🔨 <b>Dump عنيف v2.1:</b> 5 استراتيجيات + SQLite + SSE live.</p>
-<p>⏱️ المدة: 3–15 دقيقة. <b>مستحيل يفشل.</b></p>
-<div class="row"><button id="yes">🚀 ابدأ Dump عنيف</button><button id="no">لا، فك سريع</button></div>
+def run_auth_job(jid, code):
+    try:
+        update_job(jid, stage="تحليل Auth", size=len(code))
+        report = auth_analyze(code)
+        update_job(jid, stage="انتهى", code=json.dumps(report, ensure_ascii=False),
+                   note="تم التحليل", meta=json.dumps({"type": "auth_report"}), done=1)
+    except Exception as e:
+        update_job(jid, stage="خطأ", code="{}", note=f"فشل: {e}", done=1)
+
+# ============================================================ ROUTES
+def register_routes():
+
+    @app.get("/")
+    def home():
+        return Response(HTML_UI, mimetype="text/html")
+
+    @app.get("/health")
+    def health():
+        return jsonify(status="ok", version="3.0", db=os.path.exists(DB_PATH))
+
+    @app.get("/metrics")
+    def metrics():
+        with db() as c:
+            total = c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            active = c.execute("SELECT COUNT(*) FROM jobs WHERE done=0").fetchone()[0]
+            users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        return jsonify(jobs_total=total, jobs_active=active, users=users,
+                       slots_available=_SANDBOX_SLOTS._value, version="3.0")
+
+    # ---------------- Auth ----------------
+    @app.post("/api/register")
+    def register():
+        if rate_limited(): return jsonify(error="too many requests"), 429
+        d = request.get_json(silent=True) or {}
+        email = (d.get("email") or "").lower().strip()
+        pw = d.get("password") or ""
+        if not EMAIL_RE.match(email): return jsonify(error="invalid email"), 400
+        if len(pw) < 8: return jsonify(error="password must be at least 8 chars"), 400
+        with db() as c:
+            if c.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
+                return jsonify(error="email already registered"), 409
+            c.execute("INSERT INTO users(email,password_hash,role,plan,created) VALUES(?,?,'user','free',?)",
+                      (email, generate_password_hash(pw), now()))
+            uid = c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
+        session["uid"] = uid
+        audit(uid, "register", ip=request.remote_addr or "")
+        return jsonify(ok=True, user={"id": uid, "email": email, "plan": "free", "role": "user"})
+
+    @app.post("/api/login")
+    def login():
+        if rate_limited(): return jsonify(error="too many requests"), 429
+        d = request.get_json(silent=True) or {}
+        email = (d.get("email") or "").lower().strip()
+        pw = d.get("password") or ""
+        with db() as c:
+            u = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        if not u or not check_password_hash(u["password_hash"], pw):
+            return jsonify(error="invalid credentials"), 401
+        session["uid"] = u["id"]
+        with db() as c:
+            c.execute("UPDATE users SET last_login=? WHERE id=?", (now(), u["id"]))
+        audit(u["id"], "login", ip=request.remote_addr or "")
+        return jsonify(ok=True, user={"id": u["id"], "email": u["email"],
+                                       "plan": u["plan"], "role": u["role"]})
+
+    @app.post("/api/logout")
+    def logout():
+        session.clear()
+        return jsonify(ok=True)
+
+    @app.get("/api/me")
+    def me():
+        u = current_user()
+        if not u: return jsonify(user=None)
+        plan = plan_of(u)
+        return jsonify(user={
+            "id": u["id"], "email": u["email"], "role": u["role"],
+            "plan": u["plan"], "plan_label": plan["label"],
+            "limits": {"max_bytes": plan["max_bytes"], "jobs_per_day": plan["jobs_per_day"]},
+            "usage_today": {
+                "deobf": get_usage(u["id"], "deobf"),
+                "auth": get_usage(u["id"], "auth"),
+                "dump": get_usage(u["id"], "dump"),
+            }
+        })
+
+    # ---------------- Deobfuscate / Dump ----------------
+    @app.post("/api/deobf")
+    @login_required
+    def api_deobf():
+        if rate_limited(): return jsonify(error="too many requests"), 429
+        u = g.user
+        plan = plan_of(u)
+        d = request.get_json(silent=True) or {}
+        code = d.get("code")
+        mode = d.get("mode", 7)
+        if not isinstance(code, str) or not code.strip():
+            return jsonify(error="code is required"), 400
+        if len(code) > plan["max_bytes"]:
+            return jsonify(error=f"input exceeds plan limit ({plan['max_bytes']} bytes)"), 413
+        if get_usage(u["id"], "deobf") >= plan["jobs_per_day"]:
+            return jsonify(error="daily limit reached for your plan"), 429
+        bump_usage(u["id"], "deobf")
+        jid = create_job(u["id"], "deobf", request.remote_addr or "")
+        audit(u["id"], "deobf_start", f"mode={mode} size={len(code)}", request.remote_addr or "")
+        threading.Thread(target=run_deobf_job, args=(jid, code, int(mode)), daemon=True).start()
+        return jsonify(id=jid)
+
+    @app.post("/api/dump")
+    @login_required
+    def api_dump():
+        if rate_limited(): return jsonify(error="too many requests"), 429
+        u = g.user
+        plan = plan_of(u)
+        d = request.get_json(silent=True) or {}
+        code = d.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return jsonify(error="code is required"), 400
+        if len(code) > plan["max_bytes"]:
+            return jsonify(error=f"input exceeds plan limit ({plan['max_bytes']} bytes)"), 413
+        if get_usage(u["id"], "dump") >= plan["jobs_per_day"]:
+            return jsonify(error="daily dump limit reached"), 429
+        bump_usage(u["id"], "dump")
+        jid = create_job(u["id"], "dump", request.remote_addr or "")
+        threading.Thread(target=run_deobf_job, args=(jid, code, 7), daemon=True).start()
+        return jsonify(id=jid)
+
+    @app.post("/api/auth-analyze")
+    @login_required
+    def api_auth():
+        if rate_limited(): return jsonify(error="too many requests"), 429
+        u = g.user
+        plan = plan_of(u)
+        d = request.get_json(silent=True) or {}
+        code = d.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return jsonify(error="code is required"), 400
+        if len(code) > plan["max_bytes"]:
+            return jsonify(error=f"input exceeds plan limit ({plan['max_bytes']} bytes)"), 413
+        if get_usage(u["id"], "auth") >= plan["jobs_per_day"]:
+            return jsonify(error="daily auth limit reached"), 429
+        bump_usage(u["id"], "auth")
+        report = auth_analyze(code)  # fast enough to run sync
+        audit(u["id"], "auth_analyze", f"size={len(code)}", request.remote_addr or "")
+        return jsonify(report=report)
+
+    # ---------------- Job API ----------------
+    @app.get("/api/jobs/<jid>")
+    @login_required
+    def api_job(jid):
+        job = get_job(jid)
+        if not job: return jsonify(error="not found"), 404
+        if job["user_id"] != g.user["id"] and g.user["role"] != "admin":
+            return jsonify(error="forbidden"), 403
+        return jsonify(job=_job_view(job))
+
+    @app.get("/api/jobs/<jid>/stream")
+    @login_required
+    def api_job_stream(jid):
+        job = get_job(jid)
+        if not job: return jsonify(error="not found"), 404
+        if job["user_id"] != g.user["id"] and g.user["role"] != "admin":
+            return jsonify(error="forbidden"), 403
+
+        def gen():
+            while True:
+                j = get_job(jid)
+                if not j:
+                    yield f"data: {json.dumps({'error': 'gone'})}\n\n"; break
+                payload = _job_view(j, with_code=bool(j["done"]))
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if j["done"]: break
+                time.sleep(0.8)
+        return Response(stream_with_context(gen()), mimetype="text/event-stream")
+
+    @app.delete("/api/jobs/<jid>")
+    @login_required
+    def api_job_delete(jid):
+        job = get_job(jid)
+        if not job: return jsonify(ok=True)
+        if job["user_id"] != g.user["id"] and g.user["role"] != "admin":
+            return jsonify(error="forbidden"), 403
+        update_job(jid, stop=1)
+        return jsonify(ok=True)
+
+    @app.get("/api/jobs")
+    @login_required
+    def api_jobs_list():
+        with db() as c:
+            rows = c.execute(
+                "SELECT id,kind,start,done,size,stage,note FROM jobs WHERE user_id=? ORDER BY start DESC LIMIT 100",
+                (g.user["id"],)).fetchall()
+        return jsonify(jobs=[dict(r) for r in rows])
+
+    # ---------------- Admin ----------------
+    @app.get("/api/admin/users")
+    @admin_required
+    def admin_users():
+        with db() as c:
+            rows = c.execute(
+                "SELECT id,email,role,plan,created,last_login FROM users ORDER BY created DESC LIMIT 500"
+            ).fetchall()
+        return jsonify(users=[dict(r) for r in rows])
+
+    @app.post("/api/admin/users/<int:uid>/plan")
+    @admin_required
+    def admin_set_plan(uid):
+        d = request.get_json(silent=True) or {}
+        plan = d.get("plan")
+        if plan not in PLANS: return jsonify(error="invalid plan"), 400
+        with db() as c:
+            c.execute("UPDATE users SET plan=? WHERE id=?", (plan, uid))
+        audit(g.user["id"], "admin_set_plan", f"uid={uid} plan={plan}", request.remote_addr or "")
+        return jsonify(ok=True)
+
+    @app.get("/api/admin/stats")
+    @admin_required
+    def admin_stats():
+        with db() as c:
+            users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            jobs = c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            recent = c.execute("SELECT COUNT(*) FROM jobs WHERE start > ?", (now() - 86400,)).fetchone()[0]
+            by_plan = [dict(r) for r in c.execute(
+                "SELECT plan, COUNT(*) as n FROM users GROUP BY plan").fetchall()]
+        return jsonify(users=users, jobs=jobs, jobs_24h=recent, by_plan=by_plan)
+
+def _job_view(j, with_code=False):
+    v = {
+        "id": j["id"], "kind": j["kind"], "done": bool(j["done"]),
+        "size": j["size"], "stage": j["stage"] or "",
+        "seconds": int(now() - j["start"]),
+        "note": j["note"],
+    }
+    if with_code: v["code"] = j["code"]
+    if j.get("meta"):
+        try: v["meta"] = json.loads(j["meta"])
+        except Exception: pass
+    return v
+
+# ============================================================ HTML UI
+HTML_UI = r"""<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MARAWAN DEOBF v3.0</title>
+<style>
+:root[data-theme="dark"]{--bg:#0d0a1a;--surface:#151228;--surface2:#1d1934;--border:#2a2347;--ink:#f4f0ff;--dim:#a89cc8;--hi:#7cf5d0;--accent:#ff5d8f;--warn:#ffb347;--ok:#4ade80;--err:#f87171;--mono:'JetBrains Mono','Fira Code',Consolas,monospace;--sans:'Inter',system-ui,Tahoma,sans-serif}
+:root[data-theme="light"]{--bg:#f6f4ff;--surface:#ffffff;--surface2:#f0ecff;--border:#d6cff5;--ink:#1a1535;--dim:#5a5278;--hi:#0e7a5c;--accent:#d92668;--warn:#b86c00;--ok:#15803d;--err:#b91c1c}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink);font-family:var(--sans);height:100%}
+body{display:flex;flex-direction:column}
+a{color:var(--hi)}
+button,input,textarea,select{font-family:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--border);background:var(--surface2);color:var(--ink);padding:.55rem 1rem;border-radius:.5rem;font-weight:600;transition:all .15s}
+button:hover{background:var(--border)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover{filter:brightness(1.1)}
+button:disabled{opacity:.5;cursor:not-allowed}
+input[type=text],input[type=email],input[type=password],textarea,select{background:var(--surface2);border:1px solid var(--border);border-radius:.5rem;padding:.6rem .9rem;width:100%}
+textarea{font-family:var(--mono);font-size:.8rem;line-height:1.5;resize:vertical;min-height:200px}
+input:focus,textarea:focus{outline:2px solid var(--hi);border-color:var(--hi)}
+
+.topbar{display:flex;align-items:center;justify-content:space-between;padding:.75rem 1.25rem;background:var(--surface);border-bottom:1px solid var(--border);gap:1rem;flex-wrap:wrap}
+.brand{font-weight:900;font-size:1.1rem;letter-spacing:.05em;color:var(--hi);display:flex;align-items:center;gap:.5rem}
+.brand::before{content:"◆";color:var(--accent)}
+.topbar-controls{display:flex;gap:.5rem;align-items:center}
+.user-chip{background:var(--surface2);border:1px solid var(--border);border-radius:999px;padding:.35rem .9rem;font-size:.8rem;display:flex;gap:.5rem;align-items:center}
+
+.tabs{display:flex;gap:.25rem;padding:0 1rem;background:var(--surface);border-bottom:1px solid var(--border);overflow-x:auto}
+.tab{padding:.75rem 1.1rem;border:none;background:transparent;border-bottom:2px solid transparent;border-radius:0;color:var(--dim);white-space:nowrap}
+.tab.active{color:var(--hi);border-bottom-color:var(--hi)}
+.tab:hover{background:var(--surface2);color:var(--ink)}
+
+main{flex:1;overflow:auto;padding:1.25rem;max-width:1600px;margin:0 auto;width:100%}
+.view{display:none}
+.view.active{display:block}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:.75rem;padding:1rem;margin-bottom:1rem}
+.panel h2{font-size:1rem;margin-bottom:.75rem;color:var(--hi);text-transform:uppercase;letter-spacing:.05em}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+
+.action-row{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.75rem}
+.mode-row{display:flex;gap:.75rem;align-items:center;margin:.5rem 0}
+.mode-row label{font-size:.85rem;color:var(--dim);white-space:nowrap}
+.mode-row select{flex:1}
+
+.stages{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.5rem}
+.stage-chip{padding:.2rem .55rem;font-size:.7rem;border-radius:999px;background:var(--surface2);border:1px solid var(--border)}
+.stage-chip.ok{border-color:var(--ok);color:var(--ok)}
+.stage-chip.fail{border-color:var(--err);color:var(--err)}
+
+.notice{padding:.6rem .9rem;border-radius:.5rem;margin:.5rem 0;font-size:.85rem;border:1px solid var(--border)}
+.notice.err{border-color:var(--err);color:var(--err);background:rgba(248,113,113,.08)}
+.notice.ok{border-color:var(--ok);color:var(--ok);background:rgba(74,222,128,.08)}
+.notice.info{border-color:var(--hi);color:var(--hi);background:rgba(124,245,208,.06)}
+
+.auth-panel{max-width:420px;margin:4rem auto;padding:2rem}
+.auth-panel h1{text-align:center;font-size:1.5rem;color:var(--hi);margin-bottom:1rem}
+.auth-panel .field{margin-bottom:.75rem}
+.auth-panel .field label{display:block;font-size:.8rem;color:var(--dim);margin-bottom:.25rem}
+.auth-switch{text-align:center;font-size:.85rem;margin-top:1rem;color:var(--dim)}
+
+.job-list{display:flex;flex-direction:column;gap:.5rem}
+.job{display:flex;justify-content:space-between;align-items:center;padding:.6rem .9rem;background:var(--surface2);border-radius:.5rem;font-size:.85rem;gap:.75rem;flex-wrap:wrap}
+.job .badge{padding:.15rem .55rem;font-size:.7rem;border-radius:999px;background:var(--border)}
+.job .badge.done{background:var(--ok);color:#000}
+.job .badge.active{background:var(--warn);color:#000}
+
+.report-section{margin-bottom:1rem}
+.report-section h3{font-size:.9rem;color:var(--hi);margin-bottom:.5rem}
+.report-section ul{list-style:none;padding:0}
+.report-section li{padding:.35rem .6rem;background:var(--surface2);border-radius:.35rem;margin-bottom:.25rem;font-size:.8rem;font-family:var(--mono);word-break:break-word}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:.35rem .75rem;font-size:.85rem}
+.kv .k{color:var(--dim)}
+code{font-family:var(--mono);font-size:.8rem;background:var(--surface2);padding:.1rem .35rem;border-radius:.25rem}
+
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:100;padding:1rem}
+.modal{background:var(--surface);border:1px solid var(--border);border-radius:1rem;padding:1.5rem;max-width:600px;width:100%;max-height:90vh;overflow:auto}
+.modal h2{color:var(--hi);margin-bottom:1rem;font-size:1.1rem}
+
+.small{font-size:.75rem;color:var(--dim)}
+.spinner{display:inline-block;width:1rem;height:1rem;border:2px solid var(--border);border-top-color:var(--hi);border-radius:50%;animation:spin .8s linear infinite;vertical-align:middle;margin-right:.35rem}
+@keyframes spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+
+<div id="app">
+  <div class="topbar">
+    <div class="brand">MARAWAN DEOBF <span class="small">v3.0</span></div>
+    <div class="topbar-controls">
+      <button id="theme-btn" title="Theme">◐</button>
+      <button id="lang-btn" title="Language">EN</button>
+      <div id="user-chip" class="user-chip" hidden>
+        <span id="chip-email"></span>
+        <span id="chip-plan" class="small"></span>
+        <button id="logout-btn" style="padding:.15rem .5rem;font-size:.75rem">✕</button>
+      </div>
+    </div>
+  </div>
+
+  <nav id="tabs" class="tabs" hidden>
+    <button class="tab active" data-tab="deobf">🔓 Deobfuscate</button>
+    <button class="tab" data-tab="auth">🔐 Auth Analyzer</button>
+    <button class="tab" data-tab="dashboard">📊 Dashboard</button>
+    <button class="tab" data-tab="admin" id="tab-admin" hidden>⚙️ Admin</button>
+  </nav>
+
+  <main>
+    <section id="view-auth" class="view">
+      <div class="panel auth-panel">
+        <h1>MARAWAN DEOBF</h1>
+        <p class="small" style="text-align:center;margin-bottom:1.25rem">Professional Lua/Luau Deobfuscation Platform</p>
+
+        <div id="login-form">
+          <div class="field"><label>Email</label><input type="email" id="l-email" autocomplete="email"></div>
+          <div class="field"><label>Password</label><input type="password" id="l-password" autocomplete="current-password"></div>
+          <button class="primary" id="login-btn" style="width:100%">Login</button>
+          <p class="auth-switch">No account? <a href="#" id="to-register">Register</a></p>
+        </div>
+
+        <div id="register-form" hidden>
+          <div class="field"><label>Email</label><input type="email" id="r-email" autocomplete="email"></div>
+          <div class="field"><label>Password (min 8 chars)</label><input type="password" id="r-password" autocomplete="new-password"></div>
+          <button class="primary" id="register-btn" style="width:100%">Register</button>
+          <p class="auth-switch">Already have one? <a href="#" id="to-login">Login</a></p>
+        </div>
+
+        <div id="auth-msg"></div>
+      </div>
+    </section>
+
+    <section id="view-deobf" class="view">
+      <div class="panel">
+        <h2>🔓 Lua/Luau Deobfuscator</h2>
+        <div class="grid2">
+          <div>
+            <textarea id="deobf-input" placeholder="Paste Lua/Luau code here..." spellcheck="false"></textarea>
+            <div class="action-row">
+              <button id="deobf-run" class="primary">Deobfuscate</button>
+              <button id="deobf-dump">Aggressive Dump</button>
+              <button id="deobf-clear">Clear</button>
+              <span id="deobf-input-info" class="small" style="margin-left:auto;align-self:center"></span>
+            </div>
+            <div class="mode-row">
+              <label>Mode:</label>
+              <select id="deobf-mode">
+                <option value="7">Full & Clean (Best)</option>
+                <option value="0">Auto</option>
+                <option value="5">Sandbox + Log</option>
+                <option value="4">Static Only</option>
+                <option value="2">Quick Clean</option>
+              </select>
+            </div>
+            <div id="deobf-progress"></div>
+            <div id="deobf-stages" class="stages"></div>
+          </div>
+          <div>
+            <textarea id="deobf-output" readonly placeholder="Result appears here..." spellcheck="false"></textarea>
+            <div class="action-row">
+              <button id="deobf-copy">Copy</button>
+              <button id="deobf-download">Download</button>
+            </div>
+            <div id="deobf-note" class="small" style="margin-top:.5rem"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-auth" class="view" data-view="auth">
+      <div class="panel">
+        <h2>🔐 MARAWAN AUTH ANALYZER</h2>
+        <p class="small" style="margin-bottom:.75rem">Detect and analyze authentication, licensing, HWID, token, and session patterns in Lua/Luau scripts. Analysis is static and non-invasive.</p>
+        <div class="grid2">
+          <div>
+            <textarea id="auth-input" placeholder="Paste Lua/Luau script..." spellcheck="false"></textarea>
+            <div class="action-row">
+              <button id="auth-run" class="primary">Analyze Auth</button>
+              <button id="auth-clear">Clear</button>
+            </div>
+          </div>
+          <div>
+            <div id="auth-report" style="max-height:60vh;overflow:auto"></div>
+            <div class="action-row">
+              <button id="auth-copy">Copy JSON</button>
+              <button id="auth-download">Download JSON</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-dashboard" class="view">
+      <div class="panel">
+        <h2>📊 Dashboard</h2>
+        <div id="dash-stats" class="kv" style="margin-bottom:1rem"></div>
+        <h3 style="font-size:.9rem;color:var(--hi);margin:.75rem 0 .5rem">Recent Jobs</h3>
+        <div id="dash-jobs" class="job-list"></div>
+      </div>
+    </section>
+
+    <section id="view-admin" class="view">
+      <div class="panel">
+        <h2>⚙️ Admin</h2>
+        <div id="admin-stats" class="kv" style="margin-bottom:1rem"></div>
+        <h3 style="font-size:.9rem;color:var(--hi);margin:.75rem 0 .5rem">Users</h3>
+        <div id="admin-users" class="job-list"></div>
+      </div>
+    </section>
+  </main>
 </div>
-<div id="progress" hidden><span id="stage">بدء</span><span id="stats"></span></div>
-</section><section>
-<h2><span>الناتج</span><small id="info"></small></h2>
-<textarea id="o" readonly spellcheck="false" placeholder="الناتج يظهر هنا"></textarea>
-<div class="row"><button id="c">نسخ</button><button id="dl">تنزيل</button><button id="again">فكه مرة ثانية</button></div>
-<button id="diff-btn" hidden>🔍 عرض الفرق (Diff)</button>
-<p id="s" role="status"></p><div id="tags"></div>
-</section></main>
+
 <script>
-const $=id=>document.getElementById(id),MAX=800000,BIG=300000;
-let ctl=null,es=null,job=null,bigCode=null;
-function say(t,bad){$('s').textContent=t;$('s').className=bad?'bad':''}
-function showBigWarn(msg){
-  const w=$('bigwarn');
-  if(msg){w.textContent=msg;w.hidden=false}else{w.hidden=true;w.textContent=''}
+const $ = id => document.getElementById(id);
+const API = '/api';
+
+// ---- Theme + lang ----
+const themeKey = 'marawan_theme';
+const langKey = 'marawan_lang';
+document.documentElement.dataset.theme = localStorage.getItem(themeKey) || 'dark';
+function toggleTheme(){
+  const cur = document.documentElement.dataset.theme;
+  const nxt = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = nxt;
+  localStorage.setItem(themeKey, nxt);
 }
-function getInput(){
-  if(bigCode)return bigCode;
-  return $('i').value;
+$('theme-btn').onclick = toggleTheme;
+
+let LANG = localStorage.getItem(langKey) || 'en';
+function applyLang(){
+  document.documentElement.lang = LANG;
+  document.documentElement.dir = LANG === 'ar' ? 'rtl' : 'ltr';
+  $('lang-btn').textContent = LANG === 'ar' ? 'EN' : 'AR';
 }
-function getInputLen(){
-  return bigCode?bigCode.length:$('i').value.length;
+$('lang-btn').onclick = () => { LANG = LANG === 'ar' ? 'en' : 'ar'; localStorage.setItem(langKey, LANG); applyLang(); };
+applyLang();
+
+// ---- API helper ----
+async function api(path, opts={}){
+  const r = await fetch(path, {
+    method: opts.method || 'GET',
+    headers: {'Content-Type': 'application/json', ...(opts.headers || {})},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  let data = null;
+  try { data = await r.json(); } catch(e){}
+  if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+  return data;
 }
-function sync(){
-  const n=getInputLen(),has=!!$('o').value;
-  $('count').textContent=n.toLocaleString('en')+' / '+MAX.toLocaleString('en');
-  for(const id of ['c','dl','again'])$(id).disabled=!has;
-  $('info').textContent=has?$('o').value.split(String.fromCharCode(10)).length+' سطر':'';
+
+// ---- State ----
+let USER = null;
+let currentJobId = null;
+let currentEventSource = null;
+
+// ---- Bootstrap ----
+async function bootstrap(){
+  try {
+    const me = await api(API + '/me');
+    USER = me.user;
+  } catch(e){ USER = null; }
+  if (USER) { showApp(); } else { showAuth(); }
 }
-function save(){
-  try{
-    if(bigCode){localStorage.removeItem('draft');localStorage.setItem('draft_big_len',String(bigCode.length))}
-    else{localStorage.setItem('draft',$('i').value);localStorage.removeItem('draft_big_len')}
-  }catch(e){}
+
+function showAuth(){
+  $('tabs').hidden = true;
+  $('user-chip').hidden = true;
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelector('.view').classList.add('active'); // first = auth login
+  $('view-auth').classList.add('active');
 }
-async function load(x){
-  if(!x)return;
-  if(x.size>MAX)return say('الملف أكبر من 800KB',true);
-  const text=await x.text();
-  if(text.length>BIG){
-    bigCode=text;
-    $('i').value='[الملف كبير: '+Math.round(text.length/1024)+'KB — '+text.length.toLocaleString('en')+' حرف]\\n\\nعلى الموبايل مش هنعرض المحتوى (عشان الأداء).\\nاضغط "فك التشفير" أو "Dump" مباشرة — الكود محفوظ في الذاكرة وجاهز.';
-    showBigWarn('⚠️ الملف كبير ('+Math.round(text.length/1024)+'KB) — النص مخفي عن العرض على الموبايل، بس شغال عادي في الفك والـ Dump.');
-    say('تم تحميل '+x.name+' ('+Math.round(text.length/1024)+'KB) — جاهز',false);
-  }else{
-    bigCode=null;
-    $('i').value=text;
-    showBigWarn('');
-    say('تم تحميل '+x.name);
-  }
-  save();sync();
+
+function showApp(){
+  $('tabs').hidden = false;
+  $('user-chip').hidden = false;
+  $('chip-email').textContent = USER.email;
+  $('chip-plan').textContent = '· ' + USER.plan_label;
+  $('tab-admin').hidden = USER.role !== 'admin';
+  switchTab('deobf');
 }
-$('pick').onclick=()=>$('f').click();
-$('f').onchange=()=>{load($('f').files[0]);$('f').value=''};
-document.ondragover=e=>{e.preventDefault();$('i').classList.add('drop')};
-document.ondragleave=()=>$('i').classList.remove('drop');
-document.ondrop=e=>{e.preventDefault();$('i').classList.remove('drop');load(e.dataTransfer.files[0])};
-$('i').addEventListener('paste',e=>{
-  const txt=(e.clipboardData||window.clipboardData).getData('text');
-  if(txt.length>BIG){
-    e.preventDefault();
-    bigCode=txt;
-    $('i').value='[كود كبير: '+Math.round(txt.length/1024)+'KB — '+txt.length.toLocaleString('en')+' حرف]\\n\\nالنص مخفي عن العرض على الموبايل.\\nاضغط "فك التشفير" أو "Dump" — الكود جاهز.';
-    showBigWarn('⚠️ الكود كبير ('+Math.round(txt.length/1024)+'KB) — جاهز للـ Dump بس مش معروض');
-    save();sync();
-  }
+
+function switchTab(name){
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('main .view').forEach(v => v.classList.remove('active'));
+  const el = document.querySelector(`.view[data-view="${name}"]`) || $('view-' + name);
+  if (el) el.classList.add('active');
+  if (name === 'dashboard') loadDashboard();
+  if (name === 'admin') loadAdmin();
+}
+
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.dataset.tab));
+
+// ---- Auth ----
+$('to-register').onclick = e => { e.preventDefault(); $('login-form').hidden = true; $('register-form').hidden = false; };
+$('to-login').onclick = e => { e.preventDefault(); $('register-form').hidden = true; $('login-form').hidden = false; };
+
+$('login-btn').onclick = async () => {
+  $('auth-msg').innerHTML = '';
+  try {
+    const r = await api(API + '/login', {method: 'POST', body: {
+      email: $('l-email').value, password: $('l-password').value
+    }});
+    USER = r.user;
+    USER.plan_label = {free:'Free',pro:'Pro',business:'Business'}[USER.plan] || USER.plan;
+    showApp();
+  } catch(e){ $('auth-msg').innerHTML = `<div class="notice err">${e.message}</div>`; }
+};
+
+$('register-btn').onclick = async () => {
+  $('auth-msg').innerHTML = '';
+  try {
+    const r = await api(API + '/register', {method: 'POST', body: {
+      email: $('r-email').value, password: $('r-password').value
+    }});
+    USER = r.user;
+    USER.plan_label = 'Free';
+    showApp();
+  } catch(e){ $('auth-msg').innerHTML = `<div class="notice err">${e.message}</div>`; }
+};
+
+$('logout-btn').onclick = async () => {
+  await api(API + '/logout', {method: 'POST'});
+  USER = null; showAuth();
+};
+
+// ---- Deobfuscate ----
+$('deobf-input').addEventListener('input', () => {
+  $('deobf-input-info').textContent = $('deobf-input').value.length.toLocaleString() + ' chars';
 });
-$('i').oninput=()=>{
-  const n=$('i').value.length;
-  if(n>BIG&&!bigCode){
-    showBigWarn('⚠️ الكود كبير ('+Math.round(n/1024)+'KB) — ممكن الموبايل يبطّأ.');
-  }else if(n<=BIG){showBigWarn('')}
-  save();sync();
+$('deobf-clear').onclick = () => { $('deobf-input').value = ''; $('deobf-output').value = ''; $('deobf-note').textContent = ''; $('deobf-stages').innerHTML = ''; $('deobf-progress').innerHTML = ''; };
+
+$('deobf-copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('deobf-output').value); }
+  catch(e){ $('deobf-output').select(); document.execCommand('copy'); }
 };
-$('clear').onclick=()=>{
-  if(ctl)ctl.abort();if(es){es.close();es=null}job=null;bigCode=null;
-  $('i').value='';$('o').value='';$('tags').textContent='';say('');save();sync();
-  $('go').textContent='فك التشفير';$('progress').hidden=true;showBigWarn('');
+$('deobf-download').onclick = () => {
+  const blob = new Blob([$('deobf-output').value], {type:'text/plain'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'result.lua'; a.click();
+  URL.revokeObjectURL(a.href);
 };
-$('again').onclick=()=>{
-  const out=$('o').value;
-  if(out.length>BIG){bigCode=out;$('i').value='[نتيجة سابقة — '+Math.round(out.length/1024)+'KB]';showBigWarn('⚠️ النتيجة كبيرة — محفوظة في الذاكرة')}
-  else{bigCode=null;$('i').value=out;showBigWarn('')}
-  save();sync();run();
-};
-$('c').onclick=async()=>{
-  try{await navigator.clipboard.writeText($('o').value)}
-  catch(e){$('o').select();document.execCommand('copy')}
-  say('تم النسخ');
-};
-$('dl').onclick=()=>{
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(new Blob([$('o').value]));
-  a.download='result.lua';a.click();URL.revokeObjectURL(a.href);
-};
-$('diff-btn').onclick=()=>{
-  try{localStorage.setItem('result',$('o').value);localStorage.setItem('draft',bigCode||$('i').value)}catch(e){}
-  window.open('/diff','_blank');
-};
-async function run(){
-  if(ctl){ctl.abort();return}
-  const code=getInput();
-  if(!code.trim())return say('الصق السكربت أول',true);
-  if(code.length>MAX)return say('السكربت أكبر من 800KB',true);
-  ctl=new AbortController();const t0=Date.now();
-  $('go').textContent='إلغاء';$('o').value='';$('tags').textContent='';sync();
-  const timer=setInterval(()=>say('جاري الفك... '+Math.round((Date.now()-t0)/1000)+'ث'),500);
-  say('جاري الفك...');
-  try{
-    const r=await fetch('/api?json=1',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({code,mode:+$('mode').value}),
-      signal:ctl.signal
-    });
-    const d=await r.json().catch(()=>({}));
-    if(!r.ok||!d.code)throw new Error(d.error||'خطأ '+r.status);
-    clearInterval(timer);$('o').value=d.code;say(d.note);
-    for(const x of d.detected){const e=document.createElement('span');e.textContent=x;$('tags').append(e)}
-    $('diff-btn').hidden=false;
-  }catch(e){clearInterval(timer);say(e.name=='AbortError'?'تم الإلغاء':e.message,true)}
-  ctl=null;$('go').textContent='فك التشفير';sync();
+
+$('deobf-run').onclick = () => runDeobf(false);
+$('deobf-dump').onclick = () => runDeobf(true);
+
+async function runDeobf(isDump){
+  if (currentEventSource) { currentEventSource.close(); currentEventSource = null; }
+  $('deobf-output').value = ''; $('deobf-note').textContent = ''; $('deobf-stages').innerHTML = '';
+  const code = $('deobf-input').value;
+  if (!code.trim()) return $('deobf-progress').innerHTML = '<div class="notice err">Paste code first</div>';
+  $('deobf-progress').innerHTML = '<div class="notice info"><span class="spinner"></span> Processing...</div>';
+  const mode = +$('deobf-mode').value;
+  try {
+    const endpoint = isDump ? '/dump' : '/deobf';
+    const r = await api(API + endpoint, {method:'POST', body: {code, mode}});
+    watchJob(r.id, true);
+  } catch(e){
+    $('deobf-progress').innerHTML = `<div class="notice err">${e.message}</div>`;
+  }
 }
-async function dump(){
-  $('ask').hidden=true;
-  const code=getInput();
-  if(!code.trim())return say('الصق السكربت أول',true);
-  if(code.length>MAX)return say('السكربت أكبر من 800KB',true);
-  $('o').value='';$('tags').textContent='';sync();say('يبدأ الـ Dump العنيف...');
-  try{
-    const r=await fetch('/dump',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({code})
-    });
-    const d=await r.json();
-    if(!r.ok)return say(d.error,true);
-    try{localStorage.setItem('job',d.id)}catch(e){}
-    watch(d.id);
-  }catch(e){say('تعذر الاتصال بالسيرفر',true)}
-}
-function watch(id){
-  job=id;$('go').textContent='إيقاف الـ Dump';$('progress').hidden=false;
-  if(es){es.close();es=null}
-  es=new EventSource('/dump/'+id+'/stream');
-  es.onmessage=e=>{
-    const d=JSON.parse(e.data);
-    if(d.error){es.close();say(d.error,true);job=null;$('go').textContent='فك التشفير';return}
-    $('stage').textContent=d.stage||'تحليل';
-    $('stats').textContent='| '+Math.floor(d.seconds/60)+'د '+d.seconds%60+'ث | '+Math.round(d.size/1024)+'KB';
-    if(d.done){
-      es.close();$('o').value=d.code||'';say(d.note||'انتهى');
-      $('progress').hidden=true;job=null;$('go').textContent='فك التشفير';sync();
-      try{localStorage.removeItem('job')}catch(e){}
+
+function watchJob(jid, isDeobf){
+  currentJobId = jid;
+  const es = new EventSource(API + '/jobs/' + jid + '/stream');
+  currentEventSource = es;
+  es.onmessage = ev => {
+    const d = JSON.parse(ev.data);
+    if (d.error) { es.close(); $('deobf-progress').innerHTML = `<div class="notice err">${d.error}</div>`; return; }
+    $('deobf-progress').innerHTML = `<div class="notice info"><span class="spinner"></span> ${d.stage || 'working'} · ${d.seconds}s · ${Math.round(d.size/1024)}KB</div>`;
+    if (d.done) {
+      es.close(); currentEventSource = null;
+      $('deobf-progress').innerHTML = '';
+      if (isDeobf) {
+        $('deobf-output').value = d.code || '';
+        $('deobf-note').textContent = d.note || 'done';
+        if (d.meta && d.meta.stages) {
+          $('deobf-stages').innerHTML = d.meta.stages.map(s =>
+            `<span class="stage-chip ${s.ok ? 'ok' : 'fail'}">${s.ok ? '✓' : '✗'} ${s.name} (${s.ms}ms)</span>`
+          ).join('');
+        }
+      } else {
+        $('deobf-output').value = d.code || '';
+        $('deobf-note').textContent = d.note || '';
+      }
     }
   };
-  es.onerror=()=>{
-    es.close();say('انقطع الاتصال',true);job=null;
-    $('go').textContent='فك التشفير';$('progress').hidden=true;
-  };
+  es.onerror = () => { es.close(); currentEventSource = null; };
 }
-$('go').onclick=()=>{
-  if(job){fetch('/dump/'+job,{method:'DELETE'});return}
-  if(ctl){ctl.abort();return}
-  if(!getInput().trim())return say('الصق السكربت أول',true);
-  $('ask').hidden=false;
+
+// ---- Auth Analyzer ----
+$('auth-clear').onclick = () => { $('auth-input').value = ''; $('auth-report').innerHTML = ''; };
+
+$('auth-run').onclick = async () => {
+  const code = $('auth-input').value;
+  if (!code.trim()) return $('auth-report').innerHTML = '<div class="notice err">Paste script first</div>';
+  $('auth-report').innerHTML = '<div class="notice info"><span class="spinner"></span> Analyzing...</div>';
+  try {
+    const r = await api(API + '/auth-analyze', {method:'POST', body:{code}});
+    renderAuthReport(r.report);
+  } catch(e){
+    $('auth-report').innerHTML = `<div class="notice err">${e.message}</div>`;
+  }
 };
-$('yes').onclick=()=>{if(!job&&!ctl)dump()};
-$('no').onclick=()=>{$('ask').hidden=true;run()};
-try{
-  const old=localStorage.getItem('job');if(old)watch(old);
-  const draft=localStorage.getItem('draft')||'';
-  if(draft)$('i').value=draft;
-}catch(e){}
-document.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key=='Enter')run()};
-sync();
-</script></body></html>'''
 
+$('auth-copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(JSON.stringify(window._lastAuthReport || {}, null, 2)); }
+  catch(e){}
+};
+$('auth-download').onclick = () => {
+  const blob = new Blob([JSON.stringify(window._lastAuthReport || {}, null, 2)], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'auth-report.json'; a.click();
+  URL.revokeObjectURL(a.href);
+};
 
-@app.get('/')
-def home():
-    return Response(PAGE, mimetype='text/html')
+function renderAuthReport(rep){
+  window._lastAuthReport = rep;
+  const h = [];
+  h.push('<div class="report-section"><h3>Detected System</h3>');
+  if (rep.detected_system.length) {
+    h.push('<ul>' + rep.detected_system.map(s => `<li>${escapeHtml(s)}</li>`).join('') + '</ul>');
+  } else {
+    h.push('<div class="small">No auth system patterns detected.</div>');
+  }
+  h.push('</div>');
 
+  if (rep.endpoints.length) {
+    h.push('<div class="report-section"><h3>Endpoints (' + rep.endpoints.length + ')</h3><ul>');
+    rep.endpoints.forEach(e => {
+      h.push(`<li><b>${escapeHtml(e.method)}</b> ${escapeHtml(e.url)} <span class="small">(line ${e.line})</span></li>`);
+    });
+    h.push('</ul></div>');
+  }
 
-@app.get('/health')
-def health():
-    return jsonify(status='ok', version='2.1', db=os.path.exists(DB_PATH))
+  if (rep.functions.length) {
+    h.push('<div class="report-section"><h3>Auth Functions (' + rep.functions.length + ')</h3><ul>');
+    rep.functions.forEach(f => {
+      h.push(`<li><code>${escapeHtml(f.name)}</code> <span class="small">line ${f.line} · ${escapeHtml(f.role)}</span></li>`);
+    });
+    h.push('</ul></div>');
+  }
 
+  if (rep.variables.length) {
+    h.push('<div class="report-section"><h3>Auth Variables (' + rep.variables.length + ')</h3><ul>');
+    rep.variables.slice(0, 30).forEach(v => {
+      h.push(`<li><code>${escapeHtml(v.name)}</code> = <span class="small">${escapeHtml(v.value_preview)}</span> <span class="small">(line ${v.line} · ${escapeHtml(v.kind)})</span></li>`);
+    });
+    h.push('</ul></div>');
+  }
 
-@app.get('/metrics')
-def metrics():
-    with _db() as con:
-        total = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
-        active = con.execute("SELECT COUNT(*) FROM jobs WHERE done=0").fetchone()[0]
-    return jsonify(jobs_total=total, jobs_active=active, cache_size=len(CACHE),
-                   slots_available=SLOTS._value, version='2.1')
+  if (rep.sequence.length) {
+    h.push('<div class="report-section"><h3>Analysis Sequence</h3><ul>');
+    rep.sequence.slice(0, 25).forEach(s => h.push(`<li>${escapeHtml(s)}</li>`));
+    h.push('</ul></div>');
+  }
 
+  h.push('<div class="report-section"><h3>Security Assessment</h3><ul>');
+  rep.security_notes.forEach(n => h.push(`<li>${escapeHtml(n)}</li>`));
+  h.push('</ul></div>');
 
-@app.get('/test')
-def selftest():
-    out = run_sandbox('local x = 1 x += 2 loadstring("print(" .. x .. ")")()')
-    ok = 'LAYER' in out and 'print(3)' in out
-    return Response(('SANDBOX OK\n' if ok else 'SANDBOX FAILED\n') + out, mimetype='text/plain')
-
-
-def limited():
-    now = time.time()
-    ip = request.remote_addr or 'unknown'
-    with LOCK:
-        if len(HITS) > 5000: HITS.clear()
-        recent = [x for x in HITS.get(ip, []) if now - x < 60]
-        if len(recent) >= 15: return True
-        HITS[ip] = recent + [now]
-        db_job_delete_old()
-    return False
-
-
-@app.post('/dump')
-def dump_start():
-    if limited(): return jsonify(error='طلبات كثيرة، انتظر دقيقة'), 429
-    code = (request.get_json(silent=True) or {}).get('code')
-    if not isinstance(code, str) or not code.strip(): return jsonify(error='الصق السكربت أول'), 400
-    if len(code) > 800_000: return jsonify(error='الملف أكبر من 800KB'), 400
-    link = LINK.match(code)
-    if link:
-        try: code = fetch(link.group(1))
-        except Exception as e: return jsonify(error=f'ما قدرت أجيب الرابط: {why(e)}'), 400
-    with LOCK:
-        with _db() as con:
-            active = con.execute("SELECT COUNT(*) FROM jobs WHERE done=0").fetchone()[0]
-        if active >= MAX_JOBS: return jsonify(error='فيه Dump شغال الحين'), 429
-        key = secrets.token_urlsafe(16)
-        job = {'id': key, 'start': time.time(), 'size': 0, 'done': False, 'stop': False,
-               'stage': 'بدء', 'ip': request.remote_addr or ''}
-        db_job_save(job)
-    threading.Thread(target=dump_worker, args=(job, code), daemon=True).start()
-    return jsonify(id=key)
-
-
-@app.route('/dump/<key>', methods=['GET', 'DELETE'])
-def dump_status(key):
-    if request.method == 'DELETE':
-        job = db_job_load(key)
-        if job:
-            job['stop'] = True
-            db_job_save(job)
-        return jsonify(ok=True)
-    job = db_job_load(key)
-    if not job: return jsonify(error='المهمة غير موجودة'), 404
-    return jsonify(done=job['done'], seconds=int(time.time() - job['start']),
-                   size=job['size'], stage=job.get('stage', 'تحليل'),
-                   code=job.get('code'), note=job.get('note'))
-
-
-@app.get('/dump/<key>/stream')
-def dump_stream(key):
-    def gen():
-        while True:
-            job = db_job_load(key)
-            if not job:
-                yield f"data: {json.dumps({'error': 'not found'})}\n\n"
-                break
-            payload = {'done': job['done'], 'seconds': int(time.time() - job['start']),
-                       'size': job['size'], 'stage': job.get('stage', 'تحليل'),
-                       'code': job.get('code') if job['done'] else None,
-                       'note': job.get('note')}
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            if job['done']: break
-            time.sleep(1)
-    return Response(stream_with_context(gen()), mimetype='text/event-stream')
-
-
-@app.get('/diff')
-def diff_view():
-    html = '''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>Diff</title>
-<style>
-:root{color-scheme:dark}
-html,body{margin:0;background:#1b1035 !important;color:#f4f0ff !important;font:14px Tahoma,sans-serif}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;height:100vh;padding:8px;box-sizing:border-box}
-textarea{
-  width:100%;height:100%;
-  background:#120a26 !important;background-color:#120a26 !important;
-  color:#f4f0ff !important;-webkit-text-fill-color:#f4f0ff !important;
-  border:2px solid #4b3a7a;border-radius:10px;
-  font:12.5px/1.45 Consolas,Menlo,monospace;
-  direction:ltr;text-align:left;padding:10px;resize:none;
-  -webkit-appearance:none;appearance:none;-webkit-user-select:text;user-select:text;
+  if (rep.limitations.length) {
+    h.push('<div class="report-section"><h3>Limitations</h3><ul>');
+    rep.limitations.forEach(l => h.push(`<li>${escapeHtml(l)}</li>`));
+    h.push('</ul></div>');
+  }
+  $('auth-report').innerHTML = h.join('');
 }
-</style></head><body><div class="grid">
-<textarea id="left" readonly></textarea><textarea id="right" readonly></textarea></div>
-<script>
-try{
-  document.getElementById('left').value=localStorage.getItem('draft')||'';
-  document.getElementById('right').value=localStorage.getItem('result')||'';
-}catch(e){}
-</script></body></html>'''
-    return Response(html, mimetype='text/html')
 
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
-@app.post('/api')
-def api():
-    if limited(): return jsonify(error='طلبات كثيرة، انتظر دقيقة'), 429
-    data = request.get_json(silent=True) or {}
-    code, mode = data.get('code'), data.get('mode', 4)
-    if not isinstance(code, str) or not code.strip(): return jsonify(error='الصق السكربت الأول'), 400
-    if len(code) > 800_000: return jsonify(error='الملف أكبر من 800KB'), 400
-    link = LINK.match(code)
-    if link:
-        try: code = fetch(link.group(1))
-        except Exception as e: return jsonify(error=f'ما قدرتش أجيب الرابط: {why(e)}'), 400
-    try:
-        try: m = max(0, min(7, int(mode)))
-        except (TypeError, ValueError): m = 4
-        result = follow_links(deobfuscate(code, m), m)
-        if request.args.get('json') == '1': result.pop('links', None)
-        result['code'] = '-- DEOBF BY WEBSITE V2.1{MARAWAN}\n\n' + result['code']
-        return jsonify(result)
-    except Exception:
-        return jsonify(code='-- DEOBF BY WEBSITE V2.1{MARAWAN}\n-- ما قدرتش أفكه، ده السورس زي ما هو\n\n' + code,
-                       detected=['غير معروف'], note='الفك فشل، رجعتلك السورس الأصلي.')
+// ---- Dashboard ----
+async function loadDashboard(){
+  try {
+    const me = await api(API + '/me');
+    const u = me.user;
+    $('dash-stats').innerHTML = `
+      <div class="k">Plan</div><div>${escapeHtml(u.plan_label)}</div>
+      <div class="k">Max input</div><div>${(u.limits.max_bytes/1024).toFixed(0)} KB</div>
+      <div class="k">Daily limit</div><div>${u.limits.jobs_per_day}</div>
+      <div class="k">Used today</div><div>deobf: ${u.usage_today.deobf} · auth: ${u.usage_today.auth} · dump: ${u.usage_today.dump}</div>
+    `;
+    const r = await api(API + '/jobs');
+    if (!r.jobs.length) {
+      $('dash-jobs').innerHTML = '<div class="small">No jobs yet.</div>';
+    } else {
+      $('dash-jobs').innerHTML = r.jobs.map(j => `
+        <div class="job">
+          <span><code>${j.kind}</code> · ${new Date(j.start * 1000).toLocaleString()}</span>
+          <span class="badge ${j.done ? 'done' : 'active'}">${j.done ? 'done' : j.stage || 'running'}</span>
+          <span class="small">${Math.round(j.size/1024)}KB</span>
+        </div>
+      `).join('');
+    }
+  } catch(e){
+    $('dash-stats').innerHTML = `<div class="notice err">${e.message}</div>`;
+  }
+}
 
+// ---- Admin ----
+async function loadAdmin(){
+  try {
+    const s = await api(API + '/admin/stats');
+    $('admin-stats').innerHTML = `
+      <div class="k">Users</div><div>${s.users}</div>
+      <div class="k">Total jobs</div><div>${s.jobs}</div>
+      <div class="k">Jobs (24h)</div><div>${s.jobs_24h}</div>
+      <div class="k">By plan</div><div>${s.by_plan.map(p => `${p.plan}: ${p.n}`).join(' · ')}</div>
+    `;
+    const u = await api(API + '/admin/users');
+    $('admin-users').innerHTML = u.users.map(x => `
+      <div class="job">
+        <span>${escapeHtml(x.email)}</span>
+        <span class="badge">${escapeHtml(x.role)}</span>
+        <span class="badge">${escapeHtml(x.plan)}</span>
+      </div>
+    `).join('');
+  } catch(e){
+    $('admin-stats').innerHTML = `<div class="notice err">${e.message}</div>`;
+  }
+}
 
-if __name__ == '__main__':
-    if '--sandbox' in sys.argv: sandbox_child()
-    else: app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+// ---- Start ----
+bootstrap();
+</script>
+</body>
+</html>
+"""
+
+# ============================================================ MAIN
+def create_app():
+    init_db()
+    bootstrap_admin()
+    register_routes()
+    return app
+
+if __name__ == "__main__":
+    if "--sandbox" in sys.argv:
+        sandbox_child()
+    else:
+        create_app()
+        app.run(host="0.0.0.0", port=PORT, debug=(ENV == "development"))
