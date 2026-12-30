@@ -1,0 +1,17 @@
+{
+  "name": "marawan-render-lua-loader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "70MB Lua/Luau hosting and Roblox executor loadstring generator",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.2"
+  }
+}
